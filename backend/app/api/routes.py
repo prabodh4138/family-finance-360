@@ -31,7 +31,8 @@ from app.schemas.api import (
     LoanIn, LoanOut, LoanRepaymentIn,
     AccountStatementOut, StatementEntryOut,
     HouseholdUpdateIn, AuditLogOut,
-    AdminResetDatabaseIn, AdminResetDatabaseOut, AdminRestoreBackupIn
+    AdminResetDatabaseIn, AdminResetDatabaseOut, AdminRestoreBackupIn,
+    FamilySummaryOut, FamilyCreateIn, SwitchFamilyIn
 )
 from app.api.deps import current_user, current_household, require_admin
 
@@ -450,12 +451,56 @@ def list_members(h: Household = Depends(current_household), db: Session = Depend
             email=m.email,
             role=m.role,
             user_id=m.user_id,
+            household_id=h.id,
+            household_name=h.name,
             can_login=bool(m.user_id or m.email),
             is_active=m.is_active,
             account_count=len(accs),
             total_balance=tot_bal
         ))
     return results
+
+
+def _get_accessible_admin_households(user: User, db: Session) -> list[Household]:
+    owned = db.query(Household).filter(Household.owner_id == user.id).all()
+    admin_member_h_ids = [
+        row[0]
+        for row in db.query(FamilyMember.household_id)
+        .filter(
+            FamilyMember.user_id == user.id,
+            FamilyMember.role == "admin",
+            FamilyMember.is_active.is_(True),
+        )
+        .all()
+    ]
+    by_id: dict[str, Household] = {hh.id: hh for hh in owned}
+    if admin_member_h_ids:
+        for hh in db.query(Household).filter(Household.id.in_(admin_member_h_ids)).all():
+            by_id[hh.id] = hh
+    if user.household_id and user.household_id not in by_id:
+        active = db.get(Household, user.household_id)
+        if active:
+            by_id[active.id] = active
+    return sorted(by_id.values(), key=lambda x: x.created_at)
+
+
+def _resolve_target_household(
+    target_household_id: str | None,
+    user: User,
+    active_h: Household,
+    db: Session,
+) -> Household:
+    if not target_household_id or target_household_id == active_h.id:
+        return active_h
+    accessible = {hh.id: hh for hh in _get_accessible_admin_households(user, db)}
+    target_h = accessible.get(target_household_id)
+    if target_h:
+        return target_h
+    exists = db.get(Household, target_household_id)
+    if not exists:
+        raise HTTPException(status_code=404, detail="Selected target family/household not found.")
+    raise HTTPException(status_code=403, detail="You do not have admin access to the selected target family.")
+
 
 @router.post("/members", response_model=MemberOut, status_code=201)
 def add_member(
@@ -467,22 +512,23 @@ def add_member(
     if user.role != "admin":
         raise HTTPException(status_code=403, detail="Only family administrators can add new family members.")
 
+    target_h = _resolve_target_household(payload.household_id, user, h, db)
     email_clean = payload.email.lower().strip() if payload.email else None
     new_user_id = None
 
     if email_clean:
-        # Check if already in family
+        # Check if already in target family
         existing_fm = db.query(FamilyMember).filter(
-            FamilyMember.household_id == h.id,
+            FamilyMember.household_id == target_h.id,
             func.lower(FamilyMember.email) == email_clean
         ).first()
         if existing_fm:
-            raise HTTPException(status_code=409, detail=f"A family member with email '{email_clean}' is already in this family.")
+            raise HTTPException(status_code=409, detail=f"A family member with email '{email_clean}' is already in '{target_h.name}'.")
 
         # Check if User already exists
         existing_u = db.query(User).filter(func.lower(User.email) == email_clean).first()
         if existing_u:
-            if existing_u.household_id and existing_u.household_id != h.id:
+            if existing_u.household_id and existing_u.household_id != target_h.id:
                 raise HTTPException(status_code=409, detail=f"Email '{email_clean}' is already registered with another family.")
             new_user_id = existing_u.id
         elif payload.initial_password:
@@ -492,7 +538,7 @@ def add_member(
                 full_name=payload.name,
                 password_hash=hash_password(payload.initial_password),
                 role=payload.role,
-                household_id=h.id,
+                household_id=target_h.id,
                 must_change_password=True
             )
             db.add(new_u)
@@ -500,7 +546,7 @@ def add_member(
             new_user_id = new_u.id
 
     member = FamilyMember(
-        household_id=h.id,
+        household_id=target_h.id,
         user_id=new_user_id,
         name=payload.name,
         email=email_clean,
@@ -514,7 +560,7 @@ def add_member(
     # Optionally create an initial account for this member
     if payload.initial_account_name:
         initial_acc = Account(
-            household_id=h.id,
+            household_id=target_h.id,
             member_id=member.id,
             name=payload.initial_account_name,
             account_type=payload.initial_account_type or "bank",
@@ -524,19 +570,19 @@ def add_member(
 
     # Audit log
     db.add(AuditLog(
-        household_id=h.id,
+        household_id=target_h.id,
         actor_user_id=user.id,
         entity_type="member",
         entity_id=member.id,
         action="create",
-        details=f"Admin added family member {member.name} ({member.relationship_label}, Role: {member.role}, Email: {member.email})"
+        details=f"Admin added family member {member.name} to '{target_h.name}' ({member.relationship_label}, Role: {member.role}, Email: {member.email})"
     ))
 
     db.commit()
     db.refresh(member)
 
-    accs = db.query(Account).filter(Account.household_id == h.id, Account.member_id == member.id, Account.is_active.is_(True)).all()
-    tot_bal = sum((compute_account_balance(a, h.id, db) for a in accs), Decimal("0.00"))
+    accs = db.query(Account).filter(Account.household_id == target_h.id, Account.member_id == member.id, Account.is_active.is_(True)).all()
+    tot_bal = sum((compute_account_balance(a, target_h.id, db) for a in accs), Decimal("0.00"))
 
     return MemberOut(
         id=member.id,
@@ -545,6 +591,8 @@ def add_member(
         email=member.email,
         role=member.role,
         user_id=member.user_id,
+        household_id=target_h.id,
+        household_name=target_h.name,
         can_login=bool(member.user_id or member.email),
         is_active=member.is_active,
         account_count=len(accs),
@@ -2259,4 +2307,105 @@ def restore_household_backup(
         "restored_accounts": len(account_map),
         "restored_transactions": restored_tx,
         "restored_loans": len(loan_map),
+    }
+
+
+def _seed_household_starter(h: Household, admin_user: User, db: Session) -> FamilyMember:
+    """Ensure admin self-member, starter Cash & Bank accounts, and default categories exist."""
+    self_member = _ensure_admin_self_member(h, admin_user, db)
+    db.add(Account(
+        household_id=h.id,
+        member_id=self_member.id,
+        name="Cash in Hand",
+        account_type="cash",
+        opening_balance=Decimal("0.00"),
+    ))
+    db.add(Account(
+        household_id=h.id,
+        member_id=self_member.id,
+        name="Primary Bank Account",
+        account_type="bank",
+        opening_balance=Decimal("0.00"),
+    ))
+    for cat_name, tx_type in DEFAULT_CATEGORIES:
+        db.add(Category(household_id=h.id, name=cat_name, transaction_type=tx_type))
+    return self_member
+
+
+@router.get("/families", response_model=list[FamilySummaryOut])
+def list_families(
+    user: User = Depends(current_user),
+    h: Household = Depends(current_household),
+    db: Session = Depends(get_db),
+):
+    households = _get_accessible_admin_households(user, db) if user.role == "admin" else [h]
+    results = []
+    for hh in households:
+        m_cnt = db.query(FamilyMember).filter(FamilyMember.household_id == hh.id, FamilyMember.is_active.is_(True)).count()
+        a_cnt = db.query(Account).filter(Account.household_id == hh.id, Account.is_active.is_(True)).count()
+        results.append(FamilySummaryOut(
+            id=hh.id,
+            name=hh.name,
+            currency=hh.currency,
+            member_count=m_cnt,
+            account_count=a_cnt,
+            is_active_workspace=(hh.id == h.id),
+        ))
+    return results
+
+
+@router.post("/admin/families", response_model=FamilySummaryOut, status_code=201)
+def create_family(
+    payload: FamilyCreateIn,
+    user: User = Depends(require_admin),
+    h: Household = Depends(current_household),
+    db: Session = Depends(get_db),
+):
+    clean_name = payload.name.strip()
+    existing = [hh for hh in _get_accessible_admin_households(user, db) if hh.name.strip().lower() == clean_name.lower()]
+    if existing:
+        raise HTTPException(status_code=409, detail=f"You already manage a family named '{clean_name}'.")
+
+    new_h = Household(owner_id=user.id, name=clean_name, currency=payload.currency.upper())
+    db.add(new_h)
+    db.flush()
+
+    _seed_household_starter(new_h, user, db)
+    if payload.switch_to:
+        user.household_id = new_h.id
+
+    db.add(AuditLog(
+        household_id=new_h.id,
+        actor_user_id=user.id,
+        entity_type="household",
+        entity_id=new_h.id,
+        action="create",
+        details=f"Admin created new family workspace '{new_h.name}'."
+    ))
+    db.commit()
+
+    return FamilySummaryOut(
+        id=new_h.id,
+        name=new_h.name,
+        currency=new_h.currency,
+        member_count=1,
+        account_count=2,
+        is_active_workspace=(user.household_id == new_h.id),
+    )
+
+
+@router.post("/admin/switch-family")
+def switch_family(
+    payload: SwitchFamilyIn,
+    user: User = Depends(require_admin),
+    h: Household = Depends(current_household),
+    db: Session = Depends(get_db),
+):
+    target_h = _resolve_target_household(payload.household_id, user, h, db)
+    user.household_id = target_h.id
+    db.commit()
+    return {
+        "message": f"Switched active family workspace to '{target_h.name}'.",
+        "household_id": target_h.id,
+        "household_name": target_h.name,
     }

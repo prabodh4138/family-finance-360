@@ -72,10 +72,21 @@ export interface Member {
   email?: string | null;
   role: 'admin' | 'member';
   user_id?: string | null;
+  household_id?: string | null;
+  household_name?: string | null;
   can_login: boolean;
   is_active: boolean;
   account_count: number;
   total_balance: string | number;
+}
+
+export interface FamilySummary {
+  id: string;
+  name: string;
+  currency: string;
+  member_count: number;
+  account_count: number;
+  is_active_workspace: boolean;
 }
 
 export interface Account {
@@ -301,6 +312,7 @@ export const api = {
     relationship_label: string;
     email?: string;
     role?: string;
+    household_id?: string;
     initial_password?: string;
     initial_account_name?: string;
     initial_account_type?: string;
@@ -345,6 +357,14 @@ export const api = {
     `${API_BASE}/accounts/${accountId}/statement/export/csv?from_date=${fromDate}&to_date=${toDate}`,
 
   // Admin Controls
+  families: () => request<FamilySummary[]>('/families'),
+  createFamily: (payload: { name: string; currency?: string; switch_to?: boolean }) =>
+    request<FamilySummary>('/admin/families', { method: 'POST', body: JSON.stringify(payload) }),
+  switchFamily: (household_id: string) =>
+    request<{ message: string; household_id: string; household_name: string }>('/admin/switch-family', {
+      method: 'POST',
+      body: JSON.stringify({ household_id }),
+    }),
   updateHousehold: (payload: { name?: string; currency?: string }) =>
     request<{ message: string; name: string; currency: string }>('/admin/household', {
       method: 'PUT',

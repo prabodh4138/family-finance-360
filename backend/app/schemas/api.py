@@ -61,6 +61,7 @@ class MemberIn(BaseModel):
     relationship_label: str = Field(default="Other", max_length=60)
     email: EmailStr | None = None
     role: str = Field(default="member", pattern="^(admin|member)$")
+    household_id: str | None = None
     initial_password: str | None = Field(default=None, min_length=6, max_length=128)
     initial_account_name: str | None = None
     initial_account_type: str = "bank"
@@ -83,6 +84,8 @@ class MemberOut(BaseModel):
     email: str | None = None
     role: str = "member"
     user_id: str | None = None
+    household_id: str | None = None
+    household_name: str | None = None
     can_login: bool = False
     is_active: bool
     account_count: int = 0
@@ -327,3 +330,19 @@ class AdminResetDatabaseOut(BaseModel):
 class AdminRestoreBackupIn(BaseModel):
     backup: dict
     replace_existing: bool = True
+
+class FamilySummaryOut(BaseModel):
+    id: str
+    name: str
+    currency: str
+    member_count: int = 0
+    account_count: int = 0
+    is_active_workspace: bool = False
+
+class FamilyCreateIn(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    currency: str = Field(default="INR", min_length=3, max_length=3)
+    switch_to: bool = False
+
+class SwitchFamilyIn(BaseModel):
+    household_id: str

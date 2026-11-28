@@ -763,5 +763,90 @@ def test_sekura_category_and_admin_backup_reset_restore():
     assert client.post("/api/v1/auth/login", json={"email": mem_email, "password": mem_pass}).status_code == 401
 
 
+def test_multi_family_member_assignment():
+    # 1. Register Primary Family Admin
+    admin_email = f"mf_admin_{uuid.uuid4().hex[:6]}@family.org"
+    reg = client.post("/api/v1/auth/register", json={
+        "email": admin_email,
+        "full_name": "Multi Family Admin",
+        "password": "AdminPassword123!",
+        "household_name": "Primary Rana Family"
+    })
+    assert reg.status_code == 201
+    admin_headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    # Register an outsider admin to verify tenant isolation
+    outsider_reg = client.post("/api/v1/auth/register", json={
+        "email": f"outsider_{uuid.uuid4().hex[:6]}@family.org",
+        "full_name": "Outsider Admin",
+        "password": "OutsiderPass123!",
+        "household_name": "Outsider Family"
+    })
+    assert outsider_reg.status_code == 201
+    outsider_headers = {"Authorization": f"Bearer {outsider_reg.json()['access_token']}"}
+
+    # 2. Admin creates a second family
+    fam2_res = client.post("/api/v1/admin/families", headers=admin_headers, json={
+        "name": "Parents Branch Family",
+        "currency": "INR",
+        "switch_to": False
+    })
+    assert fam2_res.status_code == 201
+    fam2 = fam2_res.json()
+    assert fam2["name"] == "Parents Branch Family"
+    assert fam2["is_active_workspace"] is False
+
+    fams = client.get("/api/v1/families", headers=admin_headers).json()
+    assert len(fams) == 2
+
+    # 3. Outsider cannot add member into Admin's second family
+    bad_cross = client.post("/api/v1/members", headers=outsider_headers, json={
+        "name": "Intruder",
+        "relationship_label": "Other",
+        "household_id": fam2["id"]
+    })
+    assert bad_cross.status_code == 403
+
+    # 4. Admin saves a new family member + account directly into Parents Branch Family
+    parent_email = f"parent_{uuid.uuid4().hex[:6]}@family.org"
+    add_res = client.post("/api/v1/members", headers=admin_headers, json={
+        "name": "Father Rana",
+        "relationship_label": "Parent",
+        "email": parent_email,
+        "role": "member",
+        "household_id": fam2["id"],
+        "initial_password": "TempParentPass123!",
+        "initial_account_name": "Father SBI Pension",
+        "initial_account_type": "bank",
+        "initial_account_balance": "45000.00"
+    })
+    assert add_res.status_code == 201
+    added = add_res.json()
+    assert added["household_id"] == fam2["id"]
+    assert added["household_name"] == "Parents Branch Family"
+    assert added["account_count"] == 1
+    assert Decimal(str(added["total_balance"])) == Decimal("45000.00")
+
+    # Primary family should still have only the original admin member
+    fam1_members = client.get("/api/v1/members", headers=admin_headers).json()
+    assert all(m["id"] != added["id"] for m in fam1_members)
+
+    # 5. Switch Admin workspace to Parents Branch Family and verify member & account
+    sw = client.post("/api/v1/admin/switch-family", headers=admin_headers, json={"household_id": fam2["id"]})
+    assert sw.status_code == 200
+    assert sw.json()["household_name"] == "Parents Branch Family"
+
+    me_res = client.get("/api/v1/auth/me", headers=admin_headers)
+    assert me_res.status_code == 200
+    assert me_res.json()["household_name"] == "Parents Branch Family"
+
+    fam2_members = client.get("/api/v1/members", headers=admin_headers).json()
+    assert any(m["name"] == "Father Rana" and m["email"] == parent_email for m in fam2_members)
+    fam2_accounts = client.get("/api/v1/accounts", headers=admin_headers).json()
+    father_acc = next(a for a in fam2_accounts if a["name"] == "Father SBI Pension")
+    assert Decimal(str(father_acc["current_balance"])) == Decimal("45000.00")
+
+
+
 
 

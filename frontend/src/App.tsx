@@ -9,7 +9,7 @@ import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
 import {
   api, type Account, type AccountStatement, type Budget, type Category,
   type Member, type Loan, type SavingsGoal, type Summary, type Transaction,
-  type UserMe, type AuditLog
+  type UserMe, type AuditLog, type FamilySummary
 } from './api';
 
 const money = (value: number | string) =>
@@ -56,6 +56,7 @@ export default function App() {
   const [budgets, setBudgets] = useState<Budget[]>([]);
   const [savingsGoals, setSavingsGoals] = useState<SavingsGoal[]>([]);
   const [loans, setLoans] = useState<Loan[]>([]);
+  const [families, setFamilies] = useState<FamilySummary[]>([]);
 
   // Interactive greeting tip index
   const [greetingTipIndex, setGreetingTipIndex] = useState(0);
@@ -122,12 +123,15 @@ export default function App() {
   const [transferMember, setTransferMember] = useState('');
   const [transferDate, setTransferDate] = useState(new Date().toISOString().slice(0, 16));
 
-  // Member form states (Enhanced for Sign-in & Accounts)
+  // Member form states (Enhanced for Sign-in, Family selection & Accounts)
   const [memberName, setMemberName] = useState('');
   const [memberRelation, setMemberRelation] = useState('Other');
   const [memberEmail, setMemberEmail] = useState('');
   const [memberRole, setMemberRole] = useState<'admin' | 'member'>('member');
   const [memberInitialPass, setMemberInitialPass] = useState('');
+  const [memberTargetFamilyId, setMemberTargetFamilyId] = useState('');
+  const [creatingFamilyInline, setCreatingFamilyInline] = useState(false);
+  const [newFamilyInlineName, setNewFamilyInlineName] = useState('');
   const [memberCreateAcc, setMemberCreateAcc] = useState(false);
   const [memberInitialAccName, setMemberInitialAccName] = useState('');
   const [memberInitialAccType, setMemberInitialAccType] = useState('bank');
@@ -157,6 +161,7 @@ export default function App() {
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [resetAdminPass, setResetAdminPass] = useState('');
   const [backupBusy, setBackupBusy] = useState(false);
+  const [newFamilyModalName, setNewFamilyModalName] = useState('');
 
   // Budget & Goal form states
   const [budgetName, setBudgetName] = useState('');
@@ -196,7 +201,7 @@ export default function App() {
 
   async function refresh() {
     try {
-      const [m, a, c, s, b, g, l] = await Promise.all([
+      const [m, a, c, s, b, g, l, fams] = await Promise.all([
         api.members(),
         api.accounts(),
         api.categories(),
@@ -204,6 +209,7 @@ export default function App() {
         api.budgets(),
         api.savingsGoals(),
         api.loans(),
+        api.families().catch(() => [] as FamilySummary[]),
       ]);
       setMembers(m);
       setAccounts(a);
@@ -212,6 +218,7 @@ export default function App() {
       setBudgets(b);
       setSavingsGoals(g);
       setLoans(l);
+      setFamilies(fams);
 
       // Defaults
       if (!txAccount && a.length) setTxAccount(a[0].id);
@@ -232,12 +239,82 @@ export default function App() {
         if (p) {
           setHouseholdEditName(p.household_name);
           setHouseholdEditCurrency(p.currency);
+          setMemberTargetFamilyId(prev => prev || p.household_id);
         }
       } catch {
         // ignore
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to refresh data');
+    }
+  }
+
+  function openAddMemberModal() {
+    setEditingMember(null);
+    setMemberName('');
+    setMemberRelation('Spouse');
+    setMemberEmail('');
+    setMemberRole('member');
+    setMemberInitialPass('');
+    setMemberTargetFamilyId(userProfile?.household_id || families[0]?.id || '');
+    setCreatingFamilyInline(false);
+    setNewFamilyInlineName('');
+    setMemberCreateAcc(true);
+    setMemberInitialAccName('');
+    setMemberInitialAccType('bank');
+    setMemberInitialAccBalance('0.00');
+    setError('');
+    setModal('member');
+  }
+
+  async function handleSwitchFamily(targetHouseholdId: string) {
+    if (!targetHouseholdId || targetHouseholdId === userProfile?.household_id) return;
+    setBusy(true);
+    setError('');
+    try {
+      const res = await api.switchFamily(targetHouseholdId);
+      setStatementAccount('');
+      setTxAccount('');
+      setTransferFrom('');
+      setTransferTo('');
+      setLoanAccount('');
+      setLoanRepayAccount('');
+      setTxMember('');
+      setLoanMember('');
+      setLoanRepayMember('');
+      await refresh();
+      notifySuccess(res.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to switch family');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateFamilyInline() {
+    const clean = newFamilyInlineName.trim();
+    if (clean.length < 2) {
+      setError('Family name must be at least 2 characters.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const created = await api.createFamily({
+        name: clean,
+        currency: userProfile?.currency || 'INR',
+        switch_to: false,
+      });
+      const updatedFams = await api.families();
+      setFamilies(updatedFams);
+      setMemberTargetFamilyId(created.id);
+      setNewFamilyInlineName('');
+      setCreatingFamilyInline(false);
+      notifySuccess(`Family "${created.name}" created. New member will be saved to it.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create family');
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -1075,10 +1152,35 @@ export default function App() {
         <div className="workspace">
           <span className="avatar">{(userProfile?.household_name || 'F').slice(0, 1).toUpperCase()}</span>
           <div>
-            <b>{userProfile?.household_name || 'My Family'}</b>
+            {userProfile?.role === 'admin' && families.length > 1 ? (
+              <select
+                value={userProfile.household_id}
+                onChange={e => handleSwitchFamily(e.target.value)}
+                disabled={busy}
+                title="Switch active family workspace"
+                style={{
+                  background: '#10251d',
+                  color: '#fff',
+                  border: '1px solid #355b48',
+                  borderRadius: 6,
+                  padding: '3px 6px',
+                  fontSize: 11,
+                  fontWeight: 700,
+                  width: '100%',
+                }}
+              >
+                {families.map(f => (
+                  <option key={f.id} value={f.id}>
+                    {f.name} ({f.member_count})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <b>{userProfile?.household_name || 'My Family'}</b>
+            )}
             <small>{userProfile?.full_name || 'Owner'}</small>
           </div>
-          <ChevronDown size={15} />
+          {!(userProfile?.role === 'admin' && families.length > 1) && <ChevronDown size={15} />}
         </div>
 
         <p className="nav-label">NAVIGATION</p>
@@ -2130,6 +2232,68 @@ export default function App() {
                     {busy ? 'Saving…' : 'Save Household Settings'}
                   </button>
                 </form>
+
+                {/* Manage / Switch / Create Multiple Families */}
+                <div style={{ borderTop: '1px solid #e9eeea', marginTop: 20, paddingTop: 16 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                    <div>
+                      <b style={{ fontSize: 12, color: '#263b2f' }}>Managed Families ({families.length || 1})</b>
+                      <p className="muted" style={{ marginTop: 2 }}>
+                        Create separate families or switch between families before adding members and accounts.
+                      </p>
+                    </div>
+                  </div>
+                  {families.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+                      {families.map(f => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          className={f.id === userProfile?.household_id ? 'primary btn-sm' : 'secondary btn-sm'}
+                          disabled={busy || f.id === userProfile?.household_id}
+                          onClick={() => handleSwitchFamily(f.id)}
+                        >
+                          🏠 {f.name} ({f.member_count} members · {f.account_count} accounts)
+                          {f.id === userProfile?.household_id ? ' · Active' : ''}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <form
+                    style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 12, maxWidth: 460 }}
+                    onSubmit={async e => {
+                      e.preventDefault();
+                      if (newFamilyModalName.trim().length < 2) return;
+                      setBusy(true);
+                      setError('');
+                      try {
+                        const created = await api.createFamily({
+                          name: newFamilyModalName.trim(),
+                          currency: householdEditCurrency || 'INR',
+                          switch_to: true,
+                        });
+                        setNewFamilyModalName('');
+                        await refresh();
+                        notifySuccess(`Family "${created.name}" created and activated.`);
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : 'Failed to create family');
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    <input
+                      value={newFamilyModalName}
+                      onChange={e => setNewFamilyModalName(e.target.value)}
+                      placeholder="New family name (e.g. Parents Family)"
+                      minLength={2}
+                      style={{ flex: 1, border: '1px solid #dfe7e1', borderRadius: 8, padding: '8px 10px', fontSize: 11 }}
+                    />
+                    <button type="submit" className="secondary" disabled={busy || newFamilyModalName.trim().length < 2}>
+                      + Create Family
+                    </button>
+                  </form>
+                </div>
               </section>
 
               {/* Section 2: Family Member & Sign-In Control Center */}
@@ -2141,19 +2305,7 @@ export default function App() {
                   </div>
                   <button
                     className="primary"
-                    onClick={() => {
-                      setEditingMember(null);
-                      setMemberName('');
-                      setMemberRelation('Spouse');
-                      setMemberEmail('');
-                      setMemberRole('member');
-                      setMemberInitialPass('');
-                      setMemberCreateAcc(true);
-                      setMemberInitialAccName('');
-                      setMemberInitialAccType('bank');
-                      setMemberInitialAccBalance('0.00');
-                      setModal('member');
-                    }}
+                    onClick={openAddMemberModal}
                   >
                     <Plus size={15} /> Add Member & Account
                   </button>
@@ -2460,17 +2612,7 @@ export default function App() {
                 {userProfile?.role === 'admin' && (
                   <button
                     className="primary"
-                    onClick={() => {
-                      setEditingMember(null);
-                      setMemberName('');
-                      setMemberRelation('Spouse');
-                      setMemberEmail('');
-                      setMemberRole('member');
-                      setMemberInitialPass('');
-                      setMemberCreateAcc(true);
-                      setMemberInitialAccName('');
-                      setModal('member');
-                    }}
+                    onClick={openAddMemberModal}
                   >
                     <Plus size={16} /> Add member
                   </button>
@@ -2682,6 +2824,11 @@ export default function App() {
               </h2>
               <button className="icon-button" onClick={() => setModal(null)}><X /></button>
             </div>
+            {error && (
+              <div className="error" style={{ marginBottom: 14, textAlign: 'left' }}>
+                {error}
+              </div>
+            )}
 
             {/* Modal: Add or Edit Transaction */}
             {(modal === 'transaction' || modal === 'edit_transaction') && (
@@ -3082,17 +3229,23 @@ export default function App() {
                 setBusy(true);
                 setError('');
                 try {
-                  await api.addMember({
+                  const chosenFamilyId = memberTargetFamilyId || userProfile?.household_id || undefined;
+                  const resolvedAccName = memberCreateAcc
+                    ? (memberInitialAccName.trim() || `${memberName.trim()}'s ${memberInitialAccType === 'cash' ? 'Cash' : 'Bank Account'}`)
+                    : undefined;
+                  const savedMember = await api.addMember({
                     name: memberName.trim(),
                     relationship_label: memberRelation,
                     email: memberEmail.trim() || undefined,
                     role: memberRole,
+                    household_id: chosenFamilyId,
                     initial_password: memberInitialPass.trim() || undefined,
-                    initial_account_name: memberCreateAcc && memberInitialAccName.trim() ? memberInitialAccName.trim() : undefined,
+                    initial_account_name: resolvedAccName,
                     initial_account_type: memberInitialAccType,
                     initial_account_balance: memberCreateAcc && memberInitialAccBalance ? memberInitialAccBalance : '0.00'
                   });
-                  notifySuccess(`Family member ${memberName} added successfully.`);
+                  const famName = savedMember.household_name || families.find(f => f.id === chosenFamilyId)?.name || userProfile?.household_name || 'family';
+                  notifySuccess(`Family member ${memberName.trim()} saved to ${famName}${resolvedAccName ? ` with account "${resolvedAccName}"` : ''}.`);
                   setModal(null);
                   await refresh();
                 } catch (err) {
@@ -3102,40 +3255,92 @@ export default function App() {
                 }
               }}>
                 <label>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span>Save to Respective Family / Household</span>
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => { setCreatingFamilyInline(!creatingFamilyInline); setNewFamilyInlineName(''); }}
+                    >
+                      {creatingFamilyInline ? 'Cancel' : '+ Create new family'}
+                    </button>
+                  </div>
+                  <select
+                    required
+                    value={memberTargetFamilyId || userProfile?.household_id || ''}
+                    onChange={e => setMemberTargetFamilyId(e.target.value)}
+                  >
+                    {families.length > 0 ? (
+                      families.map(f => (
+                        <option key={f.id} value={f.id}>
+                          🏠 {f.name}{f.id === userProfile?.household_id ? ' (Current Active Family)' : ''}
+                        </option>
+                      ))
+                    ) : (
+                      <option value={userProfile?.household_id || ''}>
+                        🏠 {userProfile?.household_name || 'My Family'} (Active Family)
+                      </option>
+                    )}
+                  </select>
+                </label>
+
+                {creatingFamilyInline && (
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', background: '#f5f9f6', border: '1px solid #d9e9dd', borderRadius: 8, padding: 8 }}>
+                    <input
+                      value={newFamilyInlineName}
+                      onChange={e => setNewFamilyInlineName(e.target.value)}
+                      placeholder="e.g. Parents Family, Brother Family"
+                      style={{ flex: 1 }}
+                    />
+                    <button
+                      type="button"
+                      className="secondary btn-sm"
+                      disabled={busy || newFamilyInlineName.trim().length < 2}
+                      onClick={handleCreateFamilyInline}
+                    >
+                      Create & Select
+                    </button>
+                  </div>
+                )}
+
+                <label>
                   Member Name
                   <input required minLength={2} value={memberName} onChange={e => setMemberName(e.target.value)} placeholder="e.g. Avimanyu, Sanjukta" />
                 </label>
-                <label>
-                  Relationship
-                  <select value={memberRelation} onChange={e => setMemberRelation(e.target.value)}>
-                    {['Self', 'Spouse', 'Child', 'Parent', 'Sibling', 'Other'].map(x => <option key={x}>{x}</option>)}
-                  </select>
-                </label>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <label>
+                    Relationship
+                    <select value={memberRelation} onChange={e => setMemberRelation(e.target.value)}>
+                      {['Self', 'Spouse', 'Child', 'Parent', 'Sibling', 'Other'].map(x => <option key={x}>{x}</option>)}
+                    </select>
+                  </label>
+                  <label>
+                    Role & Permissions
+                    <select value={memberRole} onChange={e => setMemberRole(e.target.value as 'admin' | 'member')}>
+                      <option value="member">👤 Family Member</option>
+                      <option value="admin">👑 Family Admin</option>
+                    </select>
+                  </label>
+                </div>
+
                 <label>
                   Email Address (for login)
-                  <input type="email" value={memberEmail} onChange={e => setMemberEmail(e.target.value)} placeholder="member@example.com (Required for member login)" />
-                  <small className="muted" style={{ fontSize: 9 }}>The member uses this email to sign in.</small>
+                  <input type="email" value={memberEmail} onChange={e => setMemberEmail(e.target.value)} placeholder="member@example.com (for member login)" />
                 </label>
+
                 <label>
-                  Role & Permissions
-                  <select value={memberRole} onChange={e => setMemberRole(e.target.value as 'admin' | 'member')}>
-                    <option value="member">👤 Family Member (Standard)</option>
-                    <option value="admin">👑 Family Admin (Full Access)</option>
-                  </select>
-                </label>
-                <label>
-                  Initial Password (Optional)
+                  Temporary Initial Password (Optional)
                   <input
                     type="password"
                     minLength={6}
                     value={memberInitialPass}
                     onChange={e => setMemberInitialPass(e.target.value)}
-                    placeholder="Set temporary password for immediate sign in"
+                    placeholder="Min 6 chars (member changes on 1st login)"
                   />
-                  <small className="muted" style={{ fontSize: 9 }}>If provided, member can sign in right away with this password.</small>
                 </label>
 
-                <div style={{ borderTop: '1px solid #e7ede8', paddingTop: 10, marginTop: 4 }}>
+                <div style={{ borderTop: '1px solid #e7ede8', paddingTop: 10, marginTop: 2 }}>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
                     <input
                       type="checkbox"
@@ -3157,36 +3362,39 @@ export default function App() {
                     <label>
                       Account Name
                       <input
+                        required={memberCreateAcc}
                         value={memberInitialAccName}
                         onChange={e => setMemberInitialAccName(e.target.value)}
-                        placeholder="e.g. Avimanyu SBI Savings"
+                        placeholder={memberName ? `${memberName}'s Bank Account` : 'e.g. Sanjukta SBI Savings'}
                       />
                     </label>
-                    <label>
-                      Account Type
-                      <select value={memberInitialAccType} onChange={e => setMemberInitialAccType(e.target.value)}>
-                        <option value="bank">Bank Account</option>
-                        <option value="cash">Cash in Hand</option>
-                        <option value="wallet">Digital Wallet / UPI</option>
-                        <option value="investment">Investment / Demat</option>
-                      </select>
-                    </label>
-                    <label>
-                      Opening Balance (₹)
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="0"
-                        value={memberInitialAccBalance}
-                        onChange={e => setMemberInitialAccBalance(e.target.value)}
-                        placeholder="0.00"
-                      />
-                    </label>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                      <label>
+                        Account Type
+                        <select value={memberInitialAccType} onChange={e => setMemberInitialAccType(e.target.value)}>
+                          <option value="bank">Bank Account</option>
+                          <option value="cash">Cash in Hand</option>
+                          <option value="wallet">Digital Wallet / UPI</option>
+                          <option value="investment">Investment / Demat</option>
+                        </select>
+                      </label>
+                      <label>
+                        Opening Balance (₹)
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={memberInitialAccBalance}
+                          onChange={e => setMemberInitialAccBalance(e.target.value)}
+                          placeholder="0.00"
+                        />
+                      </label>
+                    </div>
                   </div>
                 )}
 
                 <button className="primary full" disabled={busy}>
-                  {busy ? 'Saving…' : 'Save Family Member'}
+                  {busy ? 'Saving…' : memberCreateAcc ? 'Save Family Member & Account' : 'Save Family Member'}
                 </button>
               </form>
             )}
