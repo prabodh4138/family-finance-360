@@ -485,3 +485,124 @@ def test_family_transfer_and_loan_calendar_date():
     assert Decimal(str(sanjukta_updated["current_balance"])) == Decimal("19000.00")
 
 
+def test_forgot_password_email_otp_flow(monkeypatch):
+    # 1. Unknown email rejected cleanly
+    unknown_resp = client.post("/api/v1/auth/forgot-password", json={
+        "email": f"nobody_{uuid.uuid4().hex[:6]}@example.com"
+    })
+    assert unknown_resp.status_code == 404
+
+    # 2. Register a household admin and add an invited member (email only, no password)
+    admin_email = f"otp_admin_{uuid.uuid4().hex[:6]}@family.org"
+    orig_pass = "InitialAdmin123!"
+    reg = client.post("/api/v1/auth/register", json={
+        "email": admin_email,
+        "full_name": "OTP Admin",
+        "password": orig_pass,
+        "household_name": "OTP Household"
+    })
+    assert reg.status_code == 201
+    admin_headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    invited_email = f"otp_member_{uuid.uuid4().hex[:6]}@family.org"
+    mem_res = client.post("/api/v1/members", headers=admin_headers, json={
+        "name": "Invited Relative",
+        "relationship_label": "Brother",
+        "email": invited_email,
+        "role": "member"
+    })
+    assert mem_res.status_code == 201
+
+    # 3. Request OTP for admin in development fallback mode
+    fp_res = client.post("/api/v1/auth/forgot-password", json={"email": admin_email})
+    assert fp_res.status_code == 200
+    fp_data = fp_res.json()
+    assert fp_data["delivery_mode"] == "dev_fallback"
+    otp_code = fp_data["dev_otp"]
+    assert otp_code and len(otp_code) == 6 and otp_code.isdigit()
+
+    # Wrong OTP decrements remaining attempts
+    wrong_otp = "000000" if otp_code != "000000" else "111111"
+    bad_verify = client.post("/api/v1/auth/verify-reset-otp", json={
+        "email": admin_email,
+        "otp": wrong_otp
+    })
+    assert bad_verify.status_code == 400
+    assert "attempt(s) remaining" in bad_verify.json()["detail"]
+
+    # Valid OTP verifies
+    good_verify = client.post("/api/v1/auth/verify-reset-otp", json={
+        "email": admin_email,
+        "otp": otp_code
+    })
+    assert good_verify.status_code == 200
+    assert good_verify.json()["valid"] is True
+
+    # Reset password using OTP and obtain access token immediately
+    new_pass = "RecoveredAdmin999!"
+    reset_res = client.post("/api/v1/auth/reset-password-otp", json={
+        "email": admin_email,
+        "otp": otp_code,
+        "new_password": new_pass
+    })
+    assert reset_res.status_code == 200
+    assert reset_res.json()["access_token"]
+    assert reset_res.json()["must_change_password"] is False
+
+    # Reusing the same OTP fails (single-use)
+    reuse_res = client.post("/api/v1/auth/reset-password-otp", json={
+        "email": admin_email,
+        "otp": otp_code,
+        "new_password": "AnotherPassword123!"
+    })
+    assert reuse_res.status_code == 400
+
+    # Old password rejected, new password accepted
+    assert client.post("/api/v1/auth/login", json={"email": admin_email, "password": orig_pass}).status_code == 401
+    assert client.post("/api/v1/auth/login", json={"email": admin_email, "password": new_pass}).status_code == 200
+
+    # 4. Lockout after 5 wrong OTP attempts
+    fp_lock = client.post("/api/v1/auth/forgot-password", json={"email": admin_email})
+    assert fp_lock.status_code == 200
+    lock_otp = fp_lock.json()["dev_otp"]
+    bad_guess = "000000" if lock_otp != "000000" else "999999"
+    for idx in range(4):
+        r = client.post("/api/v1/auth/verify-reset-otp", json={"email": admin_email, "otp": bad_guess})
+        assert r.status_code == 400
+    fifth = client.post("/api/v1/auth/verify-reset-otp", json={"email": admin_email, "otp": bad_guess})
+    assert fifth.status_code == 429
+
+    # 5. Production mode: mocked SMTP hides dev_otp; unconfigured returns 503
+    from app.core import config as app_config
+    from app.api import routes as app_routes
+    monkeypatch.setattr(app_config.settings, "environment", "production")
+
+    prod_unconf = client.post("/api/v1/auth/forgot-password", json={"email": invited_email})
+    assert prod_unconf.status_code == 503
+
+    captured = {}
+    def fake_send_otp(to_email: str, full_name: str, code: str):
+        captured["email"] = to_email
+        captured["otp"] = code
+        return True, "smtp", None
+
+    monkeypatch.setattr(app_routes, "send_otp_email", fake_send_otp)
+    prod_ok = client.post("/api/v1/auth/forgot-password", json={"email": invited_email})
+    assert prod_ok.status_code == 200
+    prod_data = prod_ok.json()
+    assert prod_data["delivery_mode"] == "smtp"
+    assert prod_data["dev_otp"] is None
+    assert captured["email"] == invited_email
+
+    # Invited member without prior password completes activation via OTP
+    mem_reset = client.post("/api/v1/auth/reset-password-otp", json={
+        "email": invited_email,
+        "otp": captured["otp"],
+        "new_password": "MemberOtpPass123!"
+    })
+    assert mem_reset.status_code == 200
+    assert mem_reset.json()["access_token"]
+    assert client.post("/api/v1/auth/login", json={"email": invited_email, "password": "MemberOtpPass123!"}).status_code == 200
+
+
+

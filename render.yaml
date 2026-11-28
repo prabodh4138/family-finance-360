@@ -31,6 +31,9 @@ services:
         value: 10080 # 7 days for convenient family use
       - key: CORS_ORIGINS
         value: http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173,https://family-finance-360-frontend.onrender.com
+      # Optional Email OTP settings (configure in Render Dashboard -> Environment):
+      # SMTP_HOST=smtp.gmail.com, SMTP_PORT=587, SMTP_USER=..., SMTP_PASSWORD=... (Gmail App Password)
+      # or RESEND_API_KEY=...
 
   # -------------------------------------------------------------
   # 2. Frontend Static Site (React + Vite PWA) - Global CDN

@@ -267,6 +267,27 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ new_password }),
     }),
+  forgotPassword: (email: string) =>
+    request<{
+      message: string;
+      email: string;
+      expires_in_minutes: number;
+      delivery_mode: string;
+      dev_otp?: string | null;
+    }>('/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    }),
+  verifyResetOtp: (email: string, otp: string) =>
+    request<{ valid: boolean; message: string }>('/auth/verify-reset-otp', {
+      method: 'POST',
+      body: JSON.stringify({ email, otp }),
+    }),
+  resetPasswordWithOtp: (email: string, otp: string, new_password: string) =>
+    request<{ access_token: string; token_type?: string; must_change_password?: boolean }>('/auth/reset-password-otp', {
+      method: 'POST',
+      body: JSON.stringify({ email, otp, new_password }),
+    }),
 
   // Categories
   categories: () => request<Category[]>('/categories'),

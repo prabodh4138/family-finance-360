@@ -35,7 +35,16 @@ export default function App() {
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
   const [household, setHousehold] = useState('My Family');
-  const [registerMode, setRegisterMode] = useState(false);
+  const [authMode, setAuthMode] = useState<'login' | 'register' | 'forgot'>('login');
+  const registerMode = authMode === 'register';
+
+  // Forgot Password / Email OTP recovery states
+  const [forgotStep, setForgotStep] = useState<'email' | 'otp' | 'password'>('email');
+  const [forgotOtp, setForgotOtp] = useState('');
+  const [forgotNewPassword, setForgotNewPassword] = useState('');
+  const [forgotConfirmPassword, setForgotConfirmPassword] = useState('');
+  const [forgotNotice, setForgotNotice] = useState('');
+  const [forgotDevOtp, setForgotDevOtp] = useState<string | null>(null);
 
   // App navigation & data
   const [tab, setTab] = useState('Overview');
@@ -287,6 +296,94 @@ export default function App() {
       notifySuccess(registerMode ? 'Household created successfully!' : 'Signed in securely!');
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unable to sign in');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openForgotPassword() {
+    setAuthMode('forgot');
+    setForgotStep('email');
+    setForgotOtp('');
+    setForgotNewPassword('');
+    setForgotConfirmPassword('');
+    setForgotNotice('');
+    setForgotDevOtp(null);
+    setError('');
+  }
+
+  async function requestResetOtp(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    if (!email.trim()) {
+      setError('Please enter your registered email address.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setForgotNotice('');
+    setForgotDevOtp(null);
+    try {
+      const res = await api.forgotPassword(email.trim());
+      setForgotStep('otp');
+      setForgotNotice(res.message);
+      if (res.dev_otp) {
+        setForgotDevOtp(res.dev_otp);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to send verification OTP');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function verifyResetOtpStep(e: React.FormEvent) {
+    e.preventDefault();
+    const cleanOtp = forgotOtp.replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      setError('Please enter the 6-digit numeric OTP sent to your email.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const res = await api.verifyResetOtp(email.trim(), cleanOtp);
+      setForgotOtp(cleanOtp);
+      setForgotStep('password');
+      setForgotNotice(res.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid or expired OTP');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function completePasswordResetWithOtp(e: React.FormEvent) {
+    e.preventDefault();
+    if (forgotNewPassword.length < 6) {
+      setError('New password must be at least 6 characters long.');
+      return;
+    }
+    if (forgotNewPassword !== forgotConfirmPassword) {
+      setError('New passwords do not match. Please verify.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const res = await api.resetPasswordWithOtp(email.trim(), forgotOtp.trim(), forgotNewPassword);
+      localStorage.setItem('ff360_access_token', res.access_token);
+      setToken(res.access_token);
+      setAuthMode('login');
+      setForgotStep('email');
+      setForgotOtp('');
+      setForgotNewPassword('');
+      setForgotConfirmPassword('');
+      setForgotNotice('');
+      setForgotDevOtp(null);
+      setPassword('');
+      notifySuccess('Password reset verified! Welcome back to Family Finance 360.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reset password');
     } finally {
       setBusy(false);
     }
@@ -628,51 +725,207 @@ export default function App() {
           <h1>Family Finance <span>360</span></h1>
           <p className="muted">Mobile-first household ledger, bank statements, fund transfers & loan tracking in INR (₹).</p>
           
-          {!registerMode ? (
+          {authMode === 'login' && (
             <div style={{ background: '#eaf4ee', border: '1px solid #c7e5d2', borderRadius: 8, padding: '9px 12px', fontSize: 11, color: '#1f5b3a', margin: '8px 0 16px', textAlign: 'left', lineHeight: 1.4 }}>
               💡 <b>Family Member Login:</b> If your Family Admin added your email to the household, enter that email and password to log in.
             </div>
-          ) : (
+          )}
+          {authMode === 'register' && (
             <div style={{ background: '#fef7e7', border: '1px solid #f6deb3', borderRadius: 8, padding: '9px 12px', fontSize: 11, color: '#7a4e09', margin: '8px 0 16px', textAlign: 'left', lineHeight: 1.4 }}>
               👑 <b>Admin Registration:</b> Creating a new household workspace. (Invited family members should use "Sign in" instead).
             </div>
           )}
+          {authMode === 'forgot' && (
+            <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 8, padding: '9px 12px', fontSize: 11, color: '#1e40af', margin: '8px 0 16px', textAlign: 'left', lineHeight: 1.4 }}>
+              🔐 <b>Password Recovery via Email OTP:</b> Verify your registered email ID with a 6-digit one-time password to reset your password and sign in.
+            </div>
+          )}
 
-          <form onSubmit={authenticate} className="form-stack">
-            {registerMode && (
-              <>
-                <label>
-                  Your full name
-                  <input required value={fullName} onChange={e => setFullName(e.target.value)} placeholder="e.g. Prabodh Kumar" />
-                </label>
-                <label>
-                  Family / Household name
-                  <input required value={household} onChange={e => setHousehold(e.target.value)} placeholder="e.g. Kumar Household" />
-                </label>
-              </>
-            )}
-            <label>
-              Email address
-              <input type="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="you@example.com" />
-            </label>
-            <label>
-              Password
-              <input
-                type="password"
-                required
-                minLength={registerMode ? 6 : 1}
-                value={password}
-                onChange={e => setPassword(e.target.value)}
-                placeholder={registerMode ? 'At least 6 characters' : 'Your password'}
-              />
-            </label>
-            {error && <div className="error">{error}</div>}
-            <button className="primary full" disabled={busy}>
-              {busy ? 'Please wait…' : registerMode ? 'Create household workspace' : 'Sign in securely'}
-            </button>
-          </form>
-          <button className="text-button" onClick={() => { setRegisterMode(!registerMode); setError(''); }}>
-            {registerMode ? 'Already registered or invited? Sign in' : 'New family setup? Create family account'}
+          {authMode === 'forgot' ? (
+            <>
+              {forgotStep === 'email' && (
+                <form onSubmit={requestResetOtp} className="form-stack">
+                  <label>
+                    Registered Email Address
+                    <input
+                      type="email"
+                      required
+                      autoFocus
+                      value={email}
+                      onChange={e => setEmail(e.target.value)}
+                      placeholder="you@example.com"
+                    />
+                  </label>
+                  {error && <div className="error">{error}</div>}
+                  <button className="primary full" disabled={busy}>
+                    {busy ? 'Sending OTP…' : 'Send 6-Digit OTP to Email'}
+                  </button>
+                </form>
+              )}
+
+              {forgotStep === 'otp' && (
+                <form onSubmit={verifyResetOtpStep} className="form-stack">
+                  {forgotNotice && (
+                    <div style={{ background: forgotDevOtp ? '#fef7e7' : '#eaf4ee', border: `1px solid ${forgotDevOtp ? '#f6deb3' : '#c7e5d2'}`, borderRadius: 8, padding: '9px 12px', fontSize: 11, color: forgotDevOtp ? '#7a4e09' : '#1f5b3a', lineHeight: 1.45 }}>
+                      {forgotNotice}
+                      {forgotDevOtp && (
+                        <div style={{ marginTop: 6 }}>
+                          <button
+                            type="button"
+                            className="secondary btn-sm"
+                            onClick={() => setForgotOtp(forgotDevOtp)}
+                          >
+                            Auto-fill OTP ({forgotDevOtp})
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <div style={{ fontSize: 11, color: '#56675c' }}>
+                    Sending to: <b>{email}</b>{' '}
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => { setForgotStep('email'); setError(''); setForgotNotice(''); setForgotDevOtp(null); }}
+                    >
+                      (Change)
+                    </button>
+                  </div>
+                  <label>
+                    Enter 6-Digit OTP
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]{6}"
+                      maxLength={6}
+                      required
+                      autoFocus
+                      value={forgotOtp}
+                      onChange={e => setForgotOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="123456"
+                      style={{ textAlign: 'center', fontSize: 18, fontWeight: 700, letterSpacing: 6 }}
+                    />
+                  </label>
+                  {error && <div className="error">{error}</div>}
+                  <button className="primary full" disabled={busy || forgotOtp.length !== 6}>
+                    {busy ? 'Verifying OTP…' : 'Verify OTP & Continue'}
+                  </button>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className="link-button"
+                      disabled={busy}
+                      onClick={() => requestResetOtp()}
+                    >
+                      Resend OTP
+                    </button>
+                    <span style={{ fontSize: 10, color: '#8a978f' }}>Valid for 10 mins</span>
+                  </div>
+                </form>
+              )}
+
+              {forgotStep === 'password' && (
+                <form onSubmit={completePasswordResetWithOtp} className="form-stack">
+                  {forgotNotice && (
+                    <div style={{ background: '#eaf4ee', border: '1px solid #c7e5d2', borderRadius: 8, padding: '9px 12px', fontSize: 11, color: '#1f5b3a', lineHeight: 1.4 }}>
+                      ✅ {forgotNotice}
+                    </div>
+                  )}
+                  <label>
+                    New Password (minimum 6 characters)
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      autoFocus
+                      value={forgotNewPassword}
+                      onChange={e => setForgotNewPassword(e.target.value)}
+                      placeholder="Enter new secure password"
+                    />
+                  </label>
+                  <label>
+                    Confirm New Password
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={forgotConfirmPassword}
+                      onChange={e => setForgotConfirmPassword(e.target.value)}
+                      placeholder="Re-enter new password"
+                    />
+                  </label>
+                  {error && <div className="error">{error}</div>}
+                  <button className="primary full" disabled={busy}>
+                    {busy ? 'Resetting & Signing In…' : 'Reset Password & Sign In'}
+                  </button>
+                </form>
+              )}
+            </>
+          ) : (
+            <form onSubmit={authenticate} className="form-stack">
+              {registerMode && (
+                <>
+                  <label>
+                    Your full name
+                    <input required value={fullName} onChange={e => setFullName(e.target.value)} placeholder="e.g. Prabodh Kumar" />
+                  </label>
+                  <label>
+                    Family / Household name
+                    <input required value={household} onChange={e => setHousehold(e.target.value)} placeholder="e.g. Kumar Household" />
+                  </label>
+                </>
+              )}
+              <label>
+                Email address
+                <input type="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="you@example.com" />
+              </label>
+              <label>
+                Password
+                <input
+                  type="password"
+                  required
+                  minLength={registerMode ? 6 : 1}
+                  value={password}
+                  onChange={e => setPassword(e.target.value)}
+                  placeholder={registerMode ? 'At least 6 characters' : 'Your password'}
+                />
+              </label>
+              {!registerMode && (
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: -4 }}>
+                  <button
+                    type="button"
+                    className="link-button"
+                    onClick={openForgotPassword}
+                  >
+                    Forgot password? Reset via Email OTP
+                  </button>
+                </div>
+              )}
+              {error && <div className="error">{error}</div>}
+              <button className="primary full" disabled={busy}>
+                {busy ? 'Please wait…' : registerMode ? 'Create household workspace' : 'Sign in securely'}
+              </button>
+            </form>
+          )}
+
+          <button
+            className="text-button"
+            onClick={() => {
+              if (authMode === 'forgot') {
+                setAuthMode('login');
+              } else {
+                setAuthMode(registerMode ? 'login' : 'register');
+              }
+              setError('');
+              setForgotNotice('');
+              setForgotDevOtp(null);
+            }}
+          >
+            {authMode === 'forgot'
+              ? '← Back to Sign in'
+              : registerMode
+              ? 'Already registered or invited? Sign in'
+              : 'New family setup? Create family account'}
           </button>
           <p className="security-note"><ShieldCheck size={15} /> Argon2id encryption · Neon Cloud PostgreSQL · INR</p>
         </section>

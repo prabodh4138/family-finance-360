@@ -33,6 +33,29 @@ class UserMeOut(BaseModel):
 class ChangePasswordIn(BaseModel):
     new_password: str = Field(min_length=6, max_length=128)
 
+class ForgotPasswordIn(BaseModel):
+    email: EmailStr
+
+class ForgotPasswordOut(BaseModel):
+    message: str
+    email: str
+    expires_in_minutes: int
+    delivery_mode: str # "smtp", "resend", or "dev_fallback"
+    dev_otp: str | None = None
+
+class VerifyResetOtpIn(BaseModel):
+    email: EmailStr
+    otp: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
+
+class VerifyResetOtpOut(BaseModel):
+    valid: bool
+    message: str
+
+class ResetPasswordWithOtpIn(BaseModel):
+    email: EmailStr
+    otp: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
+    new_password: str = Field(min_length=6, max_length=128)
+
 class MemberIn(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     relationship_label: str = Field(default="Other", max_length=60)

@@ -1,18 +1,24 @@
 import csv
 import io
-from datetime import datetime, timezone, time
+from datetime import datetime, timezone, time, timedelta
 from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
+from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import hash_password, verify_password, create_access_token
+from app.core.email_service import send_otp_email
+from app.core.security import (
+    hash_password, verify_password, create_access_token,
+    generate_otp_code, hash_otp, verify_otp_hash
+)
 from app.models.entities import (
     User, Household, FamilyMember, Account, Transaction, AuditLog,
-    Category, Budget, SavingsGoal, Loan, TransactionType
+    Category, Budget, SavingsGoal, Loan, TransactionType, PasswordResetOTP
 )
 from app.schemas.api import (
     RegisterIn, LoginIn, TokenOut, UserMeOut, ChangePasswordIn,
+    ForgotPasswordIn, ForgotPasswordOut, VerifyResetOtpIn, VerifyResetOtpOut, ResetPasswordWithOtpIn,
     MemberIn, MemberOut, MemberUpdateIn, MemberPasswordResetIn,
     AccountIn, AccountOut, AccountUpdateIn, TransferIn, TransferOut,
     CategoryIn, CategoryOut,
@@ -218,6 +224,170 @@ def change_password(
     ))
     db.commit()
     return {"message": "Password changed successfully."}
+
+
+MAX_OTP_ATTEMPTS = 5
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _find_otp_target(email_clean: str, db: Session) -> tuple[User | None, FamilyMember | None]:
+    user = db.query(User).filter(func.lower(User.email) == email_clean).first()
+    if user:
+        if not user.is_active:
+            raise HTTPException(status_code=403, detail="User account is deactivated. Contact your Family Admin.")
+        return user, None
+    invited_member = db.query(FamilyMember).filter(
+        func.lower(FamilyMember.email) == email_clean,
+        FamilyMember.is_active.is_(True)
+    ).first()
+    if invited_member:
+        return None, invited_member
+    raise HTTPException(
+        status_code=404,
+        detail="No registered or invited account found with this email address."
+    )
+
+
+def _verify_active_otp(email_clean: str, otp_code: str, db: Session) -> PasswordResetOTP:
+    record = (
+        db.query(PasswordResetOTP)
+        .filter(
+            func.lower(PasswordResetOTP.email) == email_clean,
+            PasswordResetOTP.used_at.is_(None),
+        )
+        .order_by(PasswordResetOTP.created_at.desc())
+        .first()
+    )
+    if not record:
+        raise HTTPException(status_code=400, detail="No active OTP found for this email. Please request a new OTP.")
+
+    now = datetime.now(timezone.utc)
+    if _as_utc(record.expires_at) < now:
+        record.used_at = now
+        db.commit()
+        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new OTP.")
+
+    if record.attempts >= MAX_OTP_ATTEMPTS:
+        record.used_at = now
+        db.commit()
+        raise HTTPException(status_code=429, detail="Too many incorrect OTP attempts. Please request a new OTP.")
+
+    if not verify_otp_hash(email_clean, otp_code, record.otp_hash):
+        record.attempts += 1
+        if record.attempts >= MAX_OTP_ATTEMPTS:
+            record.used_at = now
+        db.commit()
+        remaining = max(0, MAX_OTP_ATTEMPTS - record.attempts)
+        if remaining == 0:
+            raise HTTPException(status_code=429, detail="Too many incorrect OTP attempts. Please request a new OTP.")
+        raise HTTPException(status_code=400, detail=f"Invalid OTP code. {remaining} attempt(s) remaining.")
+
+    return record
+
+
+@router.post("/auth/forgot-password", response_model=ForgotPasswordOut)
+def forgot_password(payload: ForgotPasswordIn, db: Session = Depends(get_db)):
+    email_clean = payload.email.lower().strip()
+    user, invited_member = _find_otp_target(email_clean, db)
+    display_name = user.full_name if user else invited_member.name
+
+    now = datetime.now(timezone.utc)
+    # Invalidate any earlier unused OTPs for this email
+    db.query(PasswordResetOTP).filter(
+        func.lower(PasswordResetOTP.email) == email_clean,
+        PasswordResetOTP.used_at.is_(None),
+    ).update({"used_at": now}, synchronize_session=False)
+
+    otp_code = generate_otp_code()
+    otp_record = PasswordResetOTP(
+        user_id=user.id if user else None,
+        email=email_clean,
+        otp_hash=hash_otp(email_clean, otp_code),
+        expires_at=now + timedelta(minutes=settings.otp_expire_minutes),
+    )
+    db.add(otp_record)
+
+    sent, mode, err = send_otp_email(email_clean, display_name, otp_code)
+    if sent:
+        db.commit()
+        return ForgotPasswordOut(
+            message=f"A 6-digit verification OTP has been sent to {email_clean}. Please check your inbox and spam folder.",
+            email=email_clean,
+            expires_in_minutes=settings.otp_expire_minutes,
+            delivery_mode=mode,
+            dev_otp=None,
+        )
+
+    if mode == "unconfigured" and settings.environment != "production":
+        db.commit()
+        print(f"[DEV OTP] Password reset OTP for {email_clean}: {otp_code}")
+        return ForgotPasswordOut(
+            message=f"Local Dev Mode (SMTP not configured): Use verification OTP {otp_code} for {email_clean}.",
+            email=email_clean,
+            expires_in_minutes=settings.otp_expire_minutes,
+            delivery_mode="dev_fallback",
+            dev_otp=otp_code,
+        )
+
+    db.rollback()
+    if mode == "unconfigured":
+        raise HTTPException(
+            status_code=503,
+            detail="Email OTP delivery (SMTP / Resend) is not configured on the server. Set SMTP_HOST, SMTP_USER, and SMTP_PASSWORD (or RESEND_API_KEY) in environment variables.",
+        )
+    raise HTTPException(
+        status_code=502,
+        detail=f"Failed to send OTP email ({err}). Please check email server configuration.",
+    )
+
+
+@router.post("/auth/verify-reset-otp", response_model=VerifyResetOtpOut)
+def verify_reset_otp(payload: VerifyResetOtpIn, db: Session = Depends(get_db)):
+    email_clean = payload.email.lower().strip()
+    _verify_active_otp(email_clean, payload.otp, db)
+    return VerifyResetOtpOut(valid=True, message="OTP verified successfully. You can now set a new password.")
+
+
+@router.post("/auth/reset-password-otp", response_model=TokenOut)
+def reset_password_with_otp(payload: ResetPasswordWithOtpIn, db: Session = Depends(get_db)):
+    email_clean = payload.email.lower().strip()
+    otp_record = _verify_active_otp(email_clean, payload.otp, db)
+    user, invited_member = _find_otp_target(email_clean, db)
+
+    if user:
+        user.password_hash = hash_password(payload.new_password)
+        user.must_change_password = False
+    else:
+        # Provision user for an admin-invited family member who never set an initial password
+        user = User(
+            email=email_clean,
+            full_name=invited_member.name,
+            password_hash=hash_password(payload.new_password),
+            role=invited_member.role or "member",
+            household_id=invited_member.household_id,
+            must_change_password=False,
+        )
+        db.add(user)
+        db.flush()
+        invited_member.user_id = user.id
+
+    otp_record.used_at = datetime.now(timezone.utc)
+
+    if user.household_id:
+        db.add(AuditLog(
+            household_id=user.household_id,
+            actor_user_id=user.id,
+            entity_type="user",
+            entity_id=user.id,
+            action="password_reset_otp",
+            details=f"User {user.email} reset password using Email OTP."
+        ))
+
+    db.commit()
+    return TokenOut(access_token=create_access_token(user.id), must_change_password=False)
 
 
 # ==========================================

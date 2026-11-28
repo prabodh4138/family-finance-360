@@ -81,6 +81,25 @@ The repository includes a [render.yaml](../render.yaml) file which configures bo
 
 ---
 
+## Step 3b: Enable Email OTP for Forgot Password (Recommended)
+
+To send 6-digit OTP verification emails directly to users' inboxes when they click **"Forgot password? Reset via Email OTP"**:
+
+1. Open your **`family-finance-360-backend`** service in the Render Dashboard -> **Environment**.
+2. Add either **Gmail SMTP** (using a Google App Password) or **Resend API** variables:
+   - **Gmail SMTP**:
+     - `SMTP_HOST`: `smtp.gmail.com`
+     - `SMTP_PORT`: `587`
+     - `SMTP_USER`: `your-email@gmail.com`
+     - `SMTP_PASSWORD`: `your-16-char-google-app-password`
+     - `SMTP_FROM`: `your-email@gmail.com`
+   - **Or Resend HTTPS API**:
+     - `RESEND_API_KEY`: `re_xxxxxxxxx`
+     - `RESEND_FROM`: `Family Finance 360 <noreply@yourdomain.com>`
+3. Click **Save Changes**.
+
+---
+
 ## Step 4: Share with Your Relatives
 
 Your frontend site is now live on the internet (e.g. `https://family-finance-360-frontend.onrender.com`)!

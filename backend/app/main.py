@@ -23,7 +23,13 @@ class SecurityAndRateLimitMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         # Apply rate limiting on authentication routes
         path = request.url.path
-        if request.method == "POST" and (path.endswith("/auth/login") or path.endswith("/auth/register")):
+        if request.method == "POST" and (
+            path.endswith("/auth/login")
+            or path.endswith("/auth/register")
+            or path.endswith("/auth/forgot-password")
+            or path.endswith("/auth/verify-reset-otp")
+            or path.endswith("/auth/reset-password-otp")
+        ):
             client_ip = request.client.host if request.client else "127.0.0.1"
             key = f"{client_ip}:{path}"
             now = time.time()
