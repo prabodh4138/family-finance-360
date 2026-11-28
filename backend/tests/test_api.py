@@ -605,4 +605,163 @@ def test_forgot_password_email_otp_flow(monkeypatch):
     assert client.post("/api/v1/auth/login", json={"email": invited_email, "password": "MemberOtpPass123!"}).status_code == 200
 
 
+def test_sekura_category_and_admin_backup_reset_restore():
+    admin_email = f"admin_rst_{uuid.uuid4().hex[:6]}@family.org"
+    admin_pass = "AdminResetPass123!"
+    reg = client.post("/api/v1/auth/register", json={
+        "email": admin_email,
+        "full_name": "Sekura Admin",
+        "password": admin_pass,
+        "household_name": "Sekura Household"
+    })
+    assert reg.status_code == 201
+    admin_headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    # 1. Verify "Office (Sekura)" exists for both expense and income
+    cats = client.get("/api/v1/categories", headers=admin_headers).json()
+    sekura_cats = [c for c in cats if c["name"] == "Office (Sekura)"]
+    assert {c["transaction_type"] for c in sekura_cats} == {"expense", "income"}
+    sekura_expense_cat = next(c for c in sekura_cats if c["transaction_type"] == "expense")
+
+    # Idempotent custom category creation
+    custom_1 = client.post("/api/v1/categories", headers=admin_headers, json={
+        "name": "Office Travel",
+        "transaction_type": "expense"
+    })
+    assert custom_1.status_code == 201
+    custom_2 = client.post("/api/v1/categories", headers=admin_headers, json={
+        "name": "office travel",
+        "transaction_type": "expense"
+    })
+    assert custom_2.status_code == 201
+    assert custom_1.json()["id"] == custom_2.json()["id"]
+
+    # 2. Populate accounts, members, transactions, budgets, goals, and loans
+    accs = client.get("/api/v1/accounts", headers=admin_headers).json()
+    bank_acc = next(a for a in accs if "Bank" in a["name"])
+    client.put(f"/api/v1/accounts/{bank_acc['id']}", headers=admin_headers, json={"opening_balance": "20000.00"})
+
+    mem_email = f"mem_rst_{uuid.uuid4().hex[:6]}@family.org"
+    mem_pass = "MemberPass123!"
+    mem_res = client.post("/api/v1/members", headers=admin_headers, json={
+        "name": "Test Member",
+        "relationship_label": "Sibling",
+        "email": mem_email,
+        "role": "member",
+        "initial_password": mem_pass
+    })
+    assert mem_res.status_code == 201
+    mem_token = client.post("/api/v1/auth/login", json={"email": mem_email, "password": mem_pass}).json()["access_token"]
+    mem_headers = {"Authorization": f"Bearer {mem_token}"}
+
+    tx_res = client.post("/api/v1/transactions", headers=admin_headers, json={
+        "account_id": bank_acc["id"],
+        "category_id": sekura_expense_cat["id"],
+        "transaction_type": "expense",
+        "amount": "1500.00",
+        "description": "Sekura office supplies",
+        "transaction_date": datetime.now(timezone.utc).isoformat()
+    })
+    assert tx_res.status_code == 201
+    assert tx_res.json()["category_name"] == "Office (Sekura)"
+
+    client.post("/api/v1/budgets", headers=admin_headers, json={
+        "name": "Sekura Budget",
+        "category_id": sekura_expense_cat["id"],
+        "monthly_limit": "5000.00"
+    })
+    client.post("/api/v1/savings-goals", headers=admin_headers, json={
+        "name": "Emergency Reserve",
+        "target_amount": "50000.00",
+        "current_amount": "10000.00"
+    })
+    client.post("/api/v1/loans", headers=admin_headers, json={
+        "person_name": "Colleague",
+        "loan_type": "lent",
+        "principal_amount": "2000.00",
+        "account_id": bank_acc["id"]
+    })
+
+    # Non-admin member cannot export backup or reset DB
+    assert client.get("/api/v1/admin/backup", headers=mem_headers).status_code == 403
+    assert client.post("/api/v1/admin/reset-database", headers=mem_headers, json={
+        "reset_scope": "transactions_only",
+        "confirm_text": "RESET",
+        "admin_password": mem_pass,
+        "create_backup": True
+    }).status_code == 403
+
+    # 3. Export Backup as Admin
+    bk_resp = client.get("/api/v1/admin/backup", headers=admin_headers)
+    assert bk_resp.status_code == 200
+    assert "attachment;" in bk_resp.headers["content-disposition"]
+    backup_json = bk_resp.json()
+    assert len(backup_json["transactions"]) >= 2
+    assert len(backup_json["accounts"]) == 2
+    assert len(backup_json["members"]) == 2
+
+    # Wrong confirm / wrong password rejected
+    assert client.post("/api/v1/admin/reset-database", headers=admin_headers, json={
+        "reset_scope": "transactions_only",
+        "confirm_text": "WRONG",
+        "admin_password": admin_pass,
+        "create_backup": True
+    }).status_code == 400
+    assert client.post("/api/v1/admin/reset-database", headers=admin_headers, json={
+        "reset_scope": "transactions_only",
+        "confirm_text": "RESET",
+        "admin_password": "WrongPassword!",
+        "create_backup": True
+    }).status_code == 401
+
+    # 4. Soft Reset (transactions_only) with automatic backup
+    soft_reset = client.post("/api/v1/admin/reset-database", headers=admin_headers, json={
+        "reset_scope": "transactions_only",
+        "confirm_text": "RESET",
+        "admin_password": admin_pass,
+        "create_backup": True
+    })
+    assert soft_reset.status_code == 200
+    soft_data = soft_reset.json()
+    assert soft_data["backup"] is not None
+    assert len(client.get("/api/v1/transactions", headers=admin_headers).json()) == 0
+    assert len(client.get("/api/v1/loans", headers=admin_headers).json()) == 0
+    assert len(client.get("/api/v1/budgets", headers=admin_headers).json()) == 0
+    assert len(client.get("/api/v1/savings-goals", headers=admin_headers).json()) == 0
+    zero_accs = client.get("/api/v1/accounts", headers=admin_headers).json()
+    assert len(zero_accs) == 2
+    assert all(Decimal(str(a["current_balance"])) == Decimal("0.00") for a in zero_accs)
+
+    # 5. Restore from Backup
+    restore_res = client.post("/api/v1/admin/restore-backup", headers=admin_headers, json={
+        "backup": soft_data["backup"],
+        "replace_existing": True
+    })
+    assert restore_res.status_code == 200
+    restored_accs = client.get("/api/v1/accounts", headers=admin_headers).json()
+    restored_bank = next(a for a in restored_accs if "Bank" in a["name"])
+    # 20000 - 1500 - 2000 = 16500
+    assert Decimal(str(restored_bank["current_balance"])) == Decimal("16500.00")
+    assert len(client.get("/api/v1/transactions", headers=admin_headers).json()) >= 2
+
+    # 6. Full Household Factory Reset
+    full_reset = client.post("/api/v1/admin/reset-database", headers=admin_headers, json={
+        "reset_scope": "full_household",
+        "confirm_text": "RESET",
+        "admin_password": admin_pass,
+        "create_backup": True
+    })
+    assert full_reset.status_code == 200
+    assert full_reset.json()["backup"] is not None
+    assert len(client.get("/api/v1/members", headers=admin_headers).json()) == 1
+    fresh_accs = client.get("/api/v1/accounts", headers=admin_headers).json()
+    assert len(fresh_accs) == 2
+    assert all(Decimal(str(a["current_balance"])) == Decimal("0.00") for a in fresh_accs)
+    fresh_cats = client.get("/api/v1/categories", headers=admin_headers).json()
+    assert any(c["name"] == "Office (Sekura)" for c in fresh_cats)
+    # Non-owner member login is removed on full reset
+    assert client.post("/api/v1/auth/login", json={"email": mem_email, "password": mem_pass}).status_code == 401
+
+
+
 

@@ -351,6 +351,32 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   auditLogs: (limit = 50) => request<AuditLog[]>(`/admin/audit-logs?limit=${limit}`),
+  exportBackup: () => request<Record<string, any>>('/admin/backup'),
+  resetDatabase: (payload: {
+    reset_scope: 'transactions_only' | 'full_household';
+    confirm_text: string;
+    admin_password: string;
+    create_backup: boolean;
+  }) =>
+    request<{
+      message: string;
+      reset_scope: string;
+      deleted_counts: Record<string, number>;
+      backup?: Record<string, any> | null;
+    }>('/admin/reset-database', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  restoreBackup: (payload: { backup: Record<string, any>; replace_existing: boolean }) =>
+    request<{
+      message: string;
+      restored_accounts: number;
+      restored_transactions: number;
+      restored_loans: number;
+    }>('/admin/restore-backup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   // Transactions
   transactions: (params: { type?: string; member_id?: string; category_id?: string; account_id?: string; month?: string; search?: string } = {}) => {

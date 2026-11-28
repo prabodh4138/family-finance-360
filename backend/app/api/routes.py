@@ -1,5 +1,7 @@
 import csv
 import io
+import json
+import uuid
 from datetime import datetime, timezone, time, timedelta
 from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -28,7 +30,8 @@ from app.schemas.api import (
     SavingsGoalIn, SavingsGoalOut, SavingsGoalContributeIn,
     LoanIn, LoanOut, LoanRepaymentIn,
     AccountStatementOut, StatementEntryOut,
-    HouseholdUpdateIn, AuditLogOut
+    HouseholdUpdateIn, AuditLogOut,
+    AdminResetDatabaseIn, AdminResetDatabaseOut, AdminRestoreBackupIn
 )
 from app.api.deps import current_user, current_household, require_admin
 
@@ -45,11 +48,13 @@ DEFAULT_CATEGORIES = [
     ("Shopping & Clothing", TransactionType.expense),
     ("Entertainment & Dining", TransactionType.expense),
     ("Household & Maintenance", TransactionType.expense),
+    ("Office (Sekura)", TransactionType.expense),
     ("Loans & Lending", TransactionType.expense),
     ("Miscellaneous", TransactionType.expense),
     # Income
     ("Salary & Wages", TransactionType.income),
     ("Business & Freelancing", TransactionType.income),
+    ("Office (Sekura)", TransactionType.income),
     ("Investments & Dividends", TransactionType.income),
     ("Loan Repayments Received", TransactionType.income),
     ("Gifts & Grants", TransactionType.income),
@@ -58,12 +63,16 @@ DEFAULT_CATEGORIES = [
 ]
 
 def ensure_default_categories(household_id: str, db: Session):
-    existing = db.query(Category.name).filter(Category.household_id == household_id).all()
-    existing_names = {name for (name,) in existing}
+    existing = db.query(Category.name, Category.transaction_type).filter(Category.household_id == household_id).all()
+    existing_keys = {(name.strip().lower(), tx_type) for (name, tx_type) in existing}
+    added = False
     for name, tx_type in DEFAULT_CATEGORIES:
-        if name not in existing_names:
+        if (name.strip().lower(), tx_type) not in existing_keys:
             db.add(Category(household_id=household_id, name=name, transaction_type=tx_type))
-    db.commit()
+            existing_keys.add((name.strip().lower(), tx_type))
+            added = True
+    if added:
+        db.commit()
 
 
 # ==========================================
@@ -404,7 +413,19 @@ def list_categories(h: Household = Depends(current_household), db: Session = Dep
 
 @router.post("/categories", response_model=CategoryOut, status_code=201)
 def add_category(payload: CategoryIn, h: Household = Depends(current_household), db: Session = Depends(get_db)):
-    cat = Category(household_id=h.id, **payload.model_dump())
+    clean_name = payload.name.strip()
+    existing = db.query(Category).filter(
+        Category.household_id == h.id,
+        func.lower(Category.name) == clean_name.lower(),
+        Category.transaction_type == payload.transaction_type,
+    ).first()
+    if existing:
+        if not existing.is_active:
+            existing.is_active = True
+            db.commit()
+            db.refresh(existing)
+        return existing
+    cat = Category(household_id=h.id, name=clean_name, transaction_type=payload.transaction_type)
     db.add(cat)
     db.commit()
     db.refresh(cat)
@@ -1750,3 +1771,492 @@ def get_audit_logs(
             created_at=log.created_at
         ))
     return results
+
+
+# ==========================================
+# ADMIN DATABASE BACKUP, RESET & RESTORE
+# ==========================================
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.isoformat() if dt else None
+
+
+def _parse_iso(val: str | None) -> datetime | None:
+    if not val:
+        return None
+    return datetime.fromisoformat(val.replace("Z", "+00:00"))
+
+
+def _build_household_backup(h: Household, actor: User, db: Session) -> dict:
+    """Create a complete JSON-serializable snapshot of a household's database records."""
+    members = db.query(FamilyMember).filter(FamilyMember.household_id == h.id).all()
+    accounts = db.query(Account).filter(Account.household_id == h.id).all()
+    categories = db.query(Category).filter(Category.household_id == h.id).all()
+    loans = db.query(Loan).filter(Loan.household_id == h.id).all()
+    transactions = db.query(Transaction).filter(Transaction.household_id == h.id).all()
+    budgets = db.query(Budget).filter(Budget.household_id == h.id).all()
+    goals = db.query(SavingsGoal).filter(SavingsGoal.household_id == h.id).all()
+    audit_logs = db.query(AuditLog).filter(AuditLog.household_id == h.id).order_by(AuditLog.created_at.desc()).limit(500).all()
+
+    return {
+        "backup_version": "1.0",
+        "exported_at": _iso(datetime.now(timezone.utc)),
+        "exported_by": actor.email,
+        "household": {
+            "id": h.id,
+            "name": h.name,
+            "currency": h.currency,
+            "created_at": _iso(h.created_at),
+        },
+        "members": [
+            {
+                "id": m.id,
+                "name": m.name,
+                "email": m.email,
+                "role": m.role,
+                "relationship_label": m.relationship_label,
+                "is_active": m.is_active,
+                "is_owner_self": m.user_id == h.owner_id,
+                "is_actor_self": m.user_id == actor.id,
+                "created_at": _iso(m.created_at),
+            }
+            for m in members
+        ],
+        "accounts": [
+            {
+                "id": a.id,
+                "member_id": a.member_id,
+                "name": a.name,
+                "account_type": a.account_type,
+                "opening_balance": str(a.opening_balance),
+                "is_active": a.is_active,
+            }
+            for a in accounts
+        ],
+        "categories": [
+            {
+                "id": c.id,
+                "name": c.name,
+                "transaction_type": c.transaction_type.value,
+                "is_active": c.is_active,
+            }
+            for c in categories
+        ],
+        "loans": [
+            {
+                "id": ln.id,
+                "person_name": ln.person_name,
+                "loan_type": ln.loan_type,
+                "principal_amount": str(ln.principal_amount),
+                "repaid_amount": str(ln.repaid_amount),
+                "loan_date": _iso(ln.loan_date or ln.created_at),
+                "due_date": _iso(ln.due_date),
+                "description": ln.description,
+                "member_id": ln.member_id,
+                "account_id": ln.account_id,
+                "is_settled": ln.is_settled,
+                "created_at": _iso(ln.created_at),
+            }
+            for ln in loans
+        ],
+        "transactions": [
+            {
+                "id": t.id,
+                "member_id": t.member_id,
+                "account_id": t.account_id,
+                "category_id": t.category_id,
+                "transfer_account_id": t.transfer_account_id,
+                "loan_id": t.loan_id,
+                "transaction_type": t.transaction_type.value,
+                "direction": t.direction,
+                "amount": str(t.amount),
+                "description": t.description,
+                "transaction_date": _iso(t.transaction_date),
+                "deleted_at": _iso(t.deleted_at),
+                "created_at": _iso(t.created_at),
+            }
+            for t in transactions
+        ],
+        "budgets": [
+            {
+                "id": b.id,
+                "category_id": b.category_id,
+                "name": b.name,
+                "monthly_limit": str(b.monthly_limit),
+                "month": b.month,
+                "is_active": b.is_active,
+                "created_at": _iso(b.created_at),
+            }
+            for b in budgets
+        ],
+        "savings_goals": [
+            {
+                "id": g.id,
+                "name": g.name,
+                "target_amount": str(g.target_amount),
+                "current_amount": str(g.current_amount),
+                "target_date": _iso(g.target_date),
+                "notes": g.notes,
+                "is_completed": g.is_completed,
+                "created_at": _iso(g.created_at),
+            }
+            for g in goals
+        ],
+        "audit_logs": [
+            {
+                "id": al.id,
+                "entity_type": al.entity_type,
+                "entity_id": al.entity_id,
+                "action": al.action,
+                "details": al.details,
+                "created_at": _iso(al.created_at),
+            }
+            for al in audit_logs
+        ],
+    }
+
+
+def _ensure_admin_self_member(h: Household, actor: User, db: Session) -> FamilyMember:
+    self_member = db.query(FamilyMember).filter(
+        FamilyMember.household_id == h.id,
+        FamilyMember.user_id == actor.id,
+    ).first()
+    if self_member:
+        self_member.is_active = True
+        self_member.role = "admin"
+        return self_member
+    self_member = FamilyMember(
+        household_id=h.id,
+        user_id=actor.id,
+        name=actor.full_name,
+        email=actor.email.lower().strip(),
+        role="admin",
+        relationship_label="Self",
+        is_active=True,
+    )
+    db.add(self_member)
+    db.flush()
+    return self_member
+
+
+def _wipe_household_data(h: Household, actor: User, reset_scope: str, db: Session) -> dict[str, int]:
+    tx_del = db.query(Transaction).filter(Transaction.household_id == h.id).delete(synchronize_session=False)
+    loan_del = db.query(Loan).filter(Loan.household_id == h.id).delete(synchronize_session=False)
+    budget_del = db.query(Budget).filter(Budget.household_id == h.id).delete(synchronize_session=False)
+    goal_del = db.query(SavingsGoal).filter(SavingsGoal.household_id == h.id).delete(synchronize_session=False)
+
+    counts: dict[str, int] = {
+        "transactions": int(tx_del or 0),
+        "loans": int(loan_del or 0),
+        "budgets": int(budget_del or 0),
+        "savings_goals": int(goal_del or 0),
+        "accounts": 0,
+        "categories": 0,
+        "members": 0,
+    }
+
+    if reset_scope == "transactions_only":
+        db.query(Account).filter(Account.household_id == h.id).update(
+            {"opening_balance": Decimal("0.00")},
+            synchronize_session=False,
+        )
+        return counts
+
+    # Full household reset: preserve acting admin and household owner accounts so admin stays signed in
+    preserved_user_ids = {uid for uid in (actor.id, h.owner_id) if uid}
+    counts["accounts"] = int(db.query(Account).filter(Account.household_id == h.id).delete(synchronize_session=False) or 0)
+    counts["categories"] = int(db.query(Category).filter(Category.household_id == h.id).delete(synchronize_session=False) or 0)
+    db.query(AuditLog).filter(AuditLog.household_id == h.id).delete(synchronize_session=False)
+
+    non_preserved_users = (
+        db.query(User)
+        .filter(User.household_id == h.id, ~User.id.in_(list(preserved_user_ids)))
+        .all()
+    )
+    non_preserved_ids = [u.id for u in non_preserved_users]
+    non_preserved_emails = [u.email.lower().strip() for u in non_preserved_users if u.email]
+
+    if non_preserved_ids or non_preserved_emails:
+        otp_filters = []
+        if non_preserved_ids:
+            otp_filters.append(PasswordResetOTP.user_id.in_(non_preserved_ids))
+        if non_preserved_emails:
+            otp_filters.append(func.lower(PasswordResetOTP.email).in_(non_preserved_emails))
+        db.query(PasswordResetOTP).filter(or_(*otp_filters)).delete(synchronize_session=False)
+
+    counts["members"] = int(
+        db.query(FamilyMember)
+        .filter(
+            FamilyMember.household_id == h.id,
+            or_(FamilyMember.user_id.is_(None), ~FamilyMember.user_id.in_(list(preserved_user_ids))),
+        )
+        .delete(synchronize_session=False)
+        or 0
+    )
+
+    if non_preserved_ids:
+        db.query(User).filter(User.id.in_(non_preserved_ids)).delete(synchronize_session=False)
+
+    db.flush()
+    return counts
+
+
+@router.get("/admin/backup")
+def export_household_backup(
+    user: User = Depends(require_admin),
+    h: Household = Depends(current_household),
+    db: Session = Depends(get_db)
+):
+    backup = _build_household_backup(h, user, db)
+    db.add(AuditLog(
+        household_id=h.id,
+        actor_user_id=user.id,
+        entity_type="household",
+        entity_id=h.id,
+        action="export_backup",
+        details=f"Admin exported full household database backup ({len(backup['transactions'])} transactions, {len(backup['accounts'])} accounts)."
+    ))
+    db.commit()
+
+    safe_name = "".join(c.lower() if c.isalnum() else "-" for c in (h.name or "family")).strip("-") or "family"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    filename = f"ff360-backup-{safe_name}-{stamp}.json"
+    return Response(
+        content=json.dumps(backup, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/admin/reset-database", response_model=AdminResetDatabaseOut)
+def reset_household_database(
+    payload: AdminResetDatabaseIn,
+    user: User = Depends(require_admin),
+    h: Household = Depends(current_household),
+    db: Session = Depends(get_db)
+):
+    if payload.confirm_text.strip().upper() != "RESET":
+        raise HTTPException(status_code=400, detail="Please type RESET exactly to confirm database reset.")
+    if not verify_password(payload.admin_password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Incorrect administrator password. Database reset aborted.")
+
+    backup_snapshot = _build_household_backup(h, user, db) if payload.create_backup else None
+    deleted_counts = _wipe_household_data(h, user, payload.reset_scope, db)
+
+    if payload.reset_scope == "full_household":
+        self_member = _ensure_admin_self_member(h, user, db)
+        db.add(Account(
+            household_id=h.id,
+            member_id=self_member.id,
+            name="Cash in Hand",
+            account_type="cash",
+            opening_balance=Decimal("0.00"),
+        ))
+        db.add(Account(
+            household_id=h.id,
+            member_id=self_member.id,
+            name="Primary Bank Account",
+            account_type="bank",
+            opening_balance=Decimal("0.00"),
+        ))
+        for cat_name, tx_type in DEFAULT_CATEGORIES:
+            db.add(Category(household_id=h.id, name=cat_name, transaction_type=tx_type))
+
+    db.add(AuditLog(
+        household_id=h.id,
+        actor_user_id=user.id,
+        entity_type="household",
+        entity_id=h.id,
+        action="reset_database",
+        details=f"Admin performed '{payload.reset_scope}' database reset with automatic backup ({deleted_counts['transactions']} transactions cleared)."
+    ))
+    db.commit()
+
+    return AdminResetDatabaseOut(
+        message=(
+            "Full household reset completed with fresh starter accounts after securing your data backup."
+            if payload.reset_scope == "full_household"
+            else "All transactions, loans, budgets, and goals were cleared and account balances reset to ₹0.00 after securing your backup."
+        ),
+        reset_scope=payload.reset_scope,
+        deleted_counts=deleted_counts,
+        backup=backup_snapshot,
+    )
+
+
+@router.post("/admin/restore-backup")
+def restore_household_backup(
+    payload: AdminRestoreBackupIn,
+    user: User = Depends(require_admin),
+    h: Household = Depends(current_household),
+    db: Session = Depends(get_db)
+):
+    data = payload.backup or {}
+    if not isinstance(data, dict) or "accounts" not in data or "transactions" not in data:
+        raise HTTPException(status_code=400, detail="Invalid backup JSON format. Required keys: 'accounts' and 'transactions'.")
+
+    if payload.replace_existing:
+        _wipe_household_data(h, user, "full_household", db)
+
+    self_member = _ensure_admin_self_member(h, user, db)
+
+    # Restore household name/currency if present
+    hh_info = data.get("household") or {}
+    if isinstance(hh_info, dict):
+        if hh_info.get("name"):
+            h.name = str(hh_info["name"])[:120]
+        if hh_info.get("currency"):
+            h.currency = str(hh_info["currency"])[:3]
+
+    # 1. Restore Family Members
+    member_map: dict[str, str] = {}
+    for m_raw in data.get("members", []):
+        old_id = m_raw.get("id")
+        if m_raw.get("is_actor_self") or m_raw.get("is_owner_self") or (m_raw.get("email") and m_raw["email"].lower() == user.email.lower()):
+            if old_id:
+                member_map[old_id] = self_member.id
+            continue
+        new_m = FamilyMember(
+            household_id=h.id,
+            name=str(m_raw.get("name") or "Member")[:120],
+            email=m_raw.get("email"),
+            role=m_raw.get("role") if m_raw.get("role") in ("admin", "member") else "member",
+            relationship_label=str(m_raw.get("relationship_label") or "Other")[:60],
+            is_active=bool(m_raw.get("is_active", True)),
+        )
+        db.add(new_m)
+        db.flush()
+        if old_id:
+            member_map[old_id] = new_m.id
+
+    # 2. Restore Accounts
+    account_map: dict[str, str] = {}
+    for a_raw in data.get("accounts", []):
+        old_id = a_raw.get("id")
+        new_acc = Account(
+            household_id=h.id,
+            member_id=member_map.get(a_raw.get("member_id")),
+            name=str(a_raw.get("name") or "Account")[:100],
+            account_type=str(a_raw.get("account_type") or "bank")[:30],
+            opening_balance=Decimal(str(a_raw.get("opening_balance", "0.00"))),
+            is_active=bool(a_raw.get("is_active", True)),
+        )
+        db.add(new_acc)
+        db.flush()
+        if old_id:
+            account_map[old_id] = new_acc.id
+
+    # 3. Restore Categories (deduplicated against defaults)
+    ensure_default_categories(h.id, db)
+    existing_cats = db.query(Category).filter(Category.household_id == h.id).all()
+    cat_lookup = {(c.name.strip().lower(), c.transaction_type.value): c.id for c in existing_cats}
+    category_map: dict[str, str] = {}
+    for c_raw in data.get("categories", []):
+        old_id = c_raw.get("id")
+        c_name = str(c_raw.get("name") or "").strip()[:80]
+        c_type_str = c_raw.get("transaction_type", "expense")
+        if not c_name or c_type_str not in ("income", "expense", "transfer"):
+            continue
+        key = (c_name.lower(), c_type_str)
+        if key in cat_lookup:
+            if old_id:
+                category_map[old_id] = cat_lookup[key]
+        else:
+            new_c = Category(
+                household_id=h.id,
+                name=c_name,
+                transaction_type=TransactionType(c_type_str),
+                is_active=bool(c_raw.get("is_active", True)),
+            )
+            db.add(new_c)
+            db.flush()
+            cat_lookup[key] = new_c.id
+            if old_id:
+                category_map[old_id] = new_c.id
+
+    # 4. Restore Loans
+    loan_map: dict[str, str] = {}
+    for l_raw in data.get("loans", []):
+        old_id = l_raw.get("id")
+        new_l = Loan(
+            household_id=h.id,
+            person_name=str(l_raw.get("person_name") or "Person")[:120],
+            loan_type=l_raw.get("loan_type") if l_raw.get("loan_type") in ("lent", "borrowed") else "lent",
+            principal_amount=Decimal(str(l_raw.get("principal_amount", "0.00"))),
+            repaid_amount=Decimal(str(l_raw.get("repaid_amount", "0.00"))),
+            loan_date=_parse_iso(l_raw.get("loan_date")) or datetime.now(timezone.utc),
+            due_date=_parse_iso(l_raw.get("due_date")),
+            description=l_raw.get("description"),
+            member_id=member_map.get(l_raw.get("member_id")),
+            account_id=account_map.get(l_raw.get("account_id")),
+            is_settled=bool(l_raw.get("is_settled", False)),
+        )
+        db.add(new_l)
+        db.flush()
+        if old_id:
+            loan_map[old_id] = new_l.id
+
+    # 5. Restore Transactions
+    restored_tx = 0
+    for t_raw in data.get("transactions", []):
+        mapped_acc = account_map.get(t_raw.get("account_id"))
+        if not mapped_acc:
+            continue
+        tx_type_str = t_raw.get("transaction_type", "expense")
+        if tx_type_str not in ("income", "expense", "transfer"):
+            continue
+        new_tx = Transaction(
+            household_id=h.id,
+            member_id=member_map.get(t_raw.get("member_id")),
+            account_id=mapped_acc,
+            category_id=category_map.get(t_raw.get("category_id")),
+            transfer_account_id=account_map.get(t_raw.get("transfer_account_id")),
+            loan_id=loan_map.get(t_raw.get("loan_id")),
+            transaction_type=TransactionType(tx_type_str),
+            direction=t_raw.get("direction"),
+            amount=Decimal(str(t_raw.get("amount", "0.00"))),
+            description=str(t_raw.get("description") or "Restored transaction")[:240],
+            transaction_date=_parse_iso(t_raw.get("transaction_date")) or datetime.now(timezone.utc),
+            deleted_at=_parse_iso(t_raw.get("deleted_at")),
+        )
+        db.add(new_tx)
+        restored_tx += 1
+
+    # 6. Restore Budgets & Savings Goals
+    for b_raw in data.get("budgets", []):
+        db.add(Budget(
+            household_id=h.id,
+            category_id=category_map.get(b_raw.get("category_id")),
+            name=str(b_raw.get("name") or "Budget")[:100],
+            monthly_limit=Decimal(str(b_raw.get("monthly_limit", "0.00"))),
+            month=b_raw.get("month"),
+            is_active=bool(b_raw.get("is_active", True)),
+        ))
+
+    for g_raw in data.get("savings_goals", []):
+        db.add(SavingsGoal(
+            household_id=h.id,
+            name=str(g_raw.get("name") or "Goal")[:120],
+            target_amount=Decimal(str(g_raw.get("target_amount", "0.00"))),
+            current_amount=Decimal(str(g_raw.get("current_amount", "0.00"))),
+            target_date=_parse_iso(g_raw.get("target_date")),
+            notes=g_raw.get("notes"),
+            is_completed=bool(g_raw.get("is_completed", False)),
+        ))
+
+    db.add(AuditLog(
+        household_id=h.id,
+        actor_user_id=user.id,
+        entity_type="household",
+        entity_id=h.id,
+        action="restore_backup",
+        details=f"Admin restored household backup ({len(account_map)} accounts, {restored_tx} transactions, {len(loan_map)} loans)."
+    ))
+    db.commit()
+
+    return {
+        "message": f"Backup restored successfully ({len(account_map)} accounts, {restored_tx} transactions, {len(loan_map)} loans).",
+        "restored_accounts": len(account_map),
+        "restored_transactions": restored_tx,
+        "restored_loans": len(loan_map),
+    }

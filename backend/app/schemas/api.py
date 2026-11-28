@@ -308,3 +308,22 @@ class AccountStatementOut(BaseModel):
     closing_balance: Decimal
     transaction_count: int
     entries: list[StatementEntryOut]
+
+# -------------------------------------------------------------
+# Admin Database Backup & Reset Schemas
+# -------------------------------------------------------------
+class AdminResetDatabaseIn(BaseModel):
+    reset_scope: str = Field(default="transactions_only", pattern="^(transactions_only|full_household)$")
+    confirm_text: str = Field(min_length=4, max_length=20)
+    admin_password: str = Field(min_length=1, max_length=128)
+    create_backup: bool = True
+
+class AdminResetDatabaseOut(BaseModel):
+    message: str
+    reset_scope: str
+    deleted_counts: dict[str, int]
+    backup: dict | None = None
+
+class AdminRestoreBackupIn(BaseModel):
+    backup: dict
+    replace_existing: bool = True

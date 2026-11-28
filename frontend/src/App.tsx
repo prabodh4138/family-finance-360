@@ -93,6 +93,7 @@ export default function App() {
     | 'goal_contribute'
     | 'loan'
     | 'loan_repay'
+    | 'reset_database'
     | null;
   const [modal, setModal] = useState<ModalType>(null);
 
@@ -110,6 +111,8 @@ export default function App() {
   const [txMember, setTxMember] = useState('');
   const [txCategory, setTxCategory] = useState('');
   const [txDate, setTxDate] = useState(new Date().toISOString().slice(0, 16));
+  const [addingCategoryInline, setAddingCategoryInline] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
 
   // Transfer form states
   const [transferFrom, setTransferFrom] = useState('');
@@ -145,11 +148,15 @@ export default function App() {
   const [newPasswordMandatory, setNewPasswordMandatory] = useState('');
   const [confirmPasswordMandatory, setConfirmPasswordMandatory] = useState('');
 
-  // Admin household settings & audit logs
+  // Admin household settings, backup/reset & audit logs
   const [householdEditName, setHouseholdEditName] = useState('');
   const [householdEditCurrency, setHouseholdEditCurrency] = useState('INR');
   const [auditLogsList, setAuditLogsList] = useState<AuditLog[]>([]);
   const [loadingAuditLogs, setLoadingAuditLogs] = useState(false);
+  const [resetScope, setResetScope] = useState<'transactions_only' | 'full_household'>('transactions_only');
+  const [resetConfirmText, setResetConfirmText] = useState('');
+  const [resetAdminPass, setResetAdminPass] = useState('');
+  const [backupBusy, setBackupBusy] = useState(false);
 
   // Budget & Goal form states
   const [budgetName, setBudgetName] = useState('');
@@ -615,6 +622,112 @@ export default function App() {
       if (tab === 'Bank Statement') fetchStatement();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to delete transaction');
+    }
+  }
+
+  async function addInlineCategory() {
+    const clean = newCategoryName.trim();
+    if (clean.length < 2) {
+      setError('Category name must be at least 2 characters.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const created = await api.addCategory({ name: clean, transaction_type: txType });
+      const freshCats = await api.categories();
+      setCategories(freshCats);
+      setTxCategory(created.id);
+      setNewCategoryName('');
+      setAddingCategoryInline(false);
+      notifySuccess(`Category "${created.name}" added under ${txType}.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to create category');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function triggerBackupDownload(backupObj: Record<string, any>) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const blob = new Blob([JSON.stringify(backupObj, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `family-finance-360-backup-${stamp}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleDownloadBackup() {
+    setBackupBusy(true);
+    setError('');
+    try {
+      const data = await api.exportBackup();
+      triggerBackupDownload(data);
+      notifySuccess('Full household database backup (.json) downloaded.');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to export database backup');
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function handleRestoreBackupFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!window.confirm(`Restore data from "${file.name}"? Current household financial records will be replaced with the backup snapshot.`)) {
+      return;
+    }
+    setBackupBusy(true);
+    setError('');
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await api.restoreBackup({ backup: parsed, replace_existing: true });
+      notifySuccess(res.message);
+      await refresh();
+      const logs = await api.auditLogs(50).catch(() => []);
+      setAuditLogsList(logs);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to restore backup file');
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function handleResetDatabase(e: React.FormEvent) {
+    e.preventDefault();
+    if (resetConfirmText.trim().toUpperCase() !== 'RESET') {
+      setError('Please type RESET exactly to confirm database reset.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const res = await api.resetDatabase({
+        reset_scope: resetScope,
+        confirm_text: resetConfirmText.trim().toUpperCase(),
+        admin_password: resetAdminPass,
+        create_backup: true,
+      });
+      if (res.backup) {
+        triggerBackupDownload(res.backup);
+      }
+      notifySuccess(res.message);
+      setModal(null);
+      setResetConfirmText('');
+      setResetAdminPass('');
+      await refresh();
+      const logs = await api.auditLogs(50).catch(() => []);
+      setAuditLogsList(logs);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reset database');
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -2212,7 +2325,67 @@ export default function App() {
                 </div>
               </section>
 
-              {/* Section 4: Live Household Audit Logs */}
+              {/* Section 4: Database Backup, Restore & Reset Center */}
+              <section className="panel" style={{ borderColor: '#f3d5d8' }}>
+                <div className="panel-head">
+                  <div>
+                    <h2>🛡️ Database Backup, Restore & Reset</h2>
+                    <p className="muted">
+                      Export a full household JSON backup, restore a previous snapshot, or reset the database safely after automatic backup
+                    </p>
+                  </div>
+                  <span className="role-badge admin">Admin Power Control</span>
+                </div>
+
+                <div style={{ background: '#fef7e7', border: '1px solid #f6deb3', borderRadius: 8, padding: '10px 14px', fontSize: 11, color: '#7a4e09', marginTop: 14, lineHeight: 1.5 }}>
+                  💾 <b>Safe DB Reset Guarantee:</b> Resetting the database automatically downloads a complete JSON backup file of all your family members, accounts, transactions, loans, budgets, and savings goals before clearing data.
+                </div>
+
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 16 }}>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={backupBusy}
+                    onClick={handleDownloadBackup}
+                  >
+                    <Download size={14} style={{ display: 'inline', marginRight: 6 }} />
+                    {backupBusy ? 'Preparing Backup…' : 'Download Full Data Backup (.json)'}
+                  </button>
+
+                  <label
+                    className="secondary"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: backupBusy ? 'wait' : 'pointer' }}
+                  >
+                    <span>📤 Restore from Backup (.json)</span>
+                    <input
+                      type="file"
+                      accept=".json,application/json"
+                      disabled={backupBusy}
+                      onChange={handleRestoreBackupFile}
+                      style={{ display: 'none' }}
+                    />
+                  </label>
+
+                  <button
+                    type="button"
+                    className="danger-ghost"
+                    style={{ borderColor: '#e6b8bd', fontWeight: 700 }}
+                    disabled={backupBusy || busy}
+                    onClick={() => {
+                      setResetScope('transactions_only');
+                      setResetConfirmText('');
+                      setResetAdminPass('');
+                      setError('');
+                      setModal('reset_database');
+                    }}
+                  >
+                    <Trash2 size={14} style={{ display: 'inline', marginRight: 6 }} />
+                    Backup & Reset Database
+                  </button>
+                </div>
+              </section>
+
+              {/* Section 5: Live Household Audit Logs */}
               <section className="panel">
                 <div className="panel-head">
                   <div>
@@ -2505,6 +2678,7 @@ export default function App() {
                 {modal === 'goal_contribute' && `Add Funds: ${selectedGoal?.name}`}
                 {modal === 'loan' && 'Record Loan / Borrowing'}
                 {modal === 'loan_repay' && `Record Repayment: ${selectedLoan?.person_name}`}
+                {modal === 'reset_database' && '⚠️ Backup & Reset Household Database'}
               </h2>
               <button className="icon-button" onClick={() => setModal(null)}><X /></button>
             </div>
@@ -2578,7 +2752,16 @@ export default function App() {
                 </label>
 
                 <label>
-                  Category
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span>Category</span>
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => { setAddingCategoryInline(!addingCategoryInline); setNewCategoryName(''); }}
+                    >
+                      {addingCategoryInline ? 'Cancel' : '+ New category'}
+                    </button>
+                  </div>
                   <select value={txCategory} onChange={e => setTxCategory(e.target.value)}>
                     <option value="">Uncategorized</option>
                     {categories
@@ -2586,6 +2769,25 @@ export default function App() {
                       .map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
                   </select>
                 </label>
+
+                {addingCategoryInline && (
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', background: '#f5f9f6', border: '1px solid #d9e9dd', borderRadius: 8, padding: 8 }}>
+                    <input
+                      value={newCategoryName}
+                      onChange={e => setNewCategoryName(e.target.value)}
+                      placeholder="e.g. Office (Sekura)"
+                      style={{ flex: 1 }}
+                    />
+                    <button
+                      type="button"
+                      className="secondary btn-sm"
+                      disabled={busy || newCategoryName.trim().length < 2}
+                      onClick={addInlineCategory}
+                    >
+                      Add
+                    </button>
+                  </div>
+                )}
 
                 <label>
                   Date & Time
@@ -3299,6 +3501,52 @@ export default function App() {
                 </label>
                 <button className="primary full" disabled={busy}>
                   {busy ? 'Saving…' : 'Deposit funds'}
+                </button>
+              </form>
+            )}
+
+            {/* Modal: Backup & Reset Household Database */}
+            {modal === 'reset_database' && (
+              <form className="form-stack" onSubmit={handleResetDatabase}>
+                <div style={{ background: '#fff0f0', border: '1px solid #f3d5d8', borderRadius: 8, padding: '10px 14px', fontSize: 11, color: '#9c323c', lineHeight: 1.5 }}>
+                  ⚠️ <b>Automatic Backup First:</b> When you confirm, a complete <code>.json</code> backup of your household database will download immediately before resetting data.
+                </div>
+
+                <label>
+                  Reset Scope
+                  <select value={resetScope} onChange={e => setResetScope(e.target.value as 'transactions_only' | 'full_household')}>
+                    <option value="transactions_only">Clear Transactions, Loans, Budgets & Goals (Zero Balances, Keep Members & Accounts)</option>
+                    <option value="full_household">Full Household Factory Reset (Wipe All Financial Data & Non-Owner Members, Fresh Starter Accounts)</option>
+                  </select>
+                </label>
+
+                <label>
+                  Type <b>RESET</b> to confirm
+                  <input
+                    required
+                    value={resetConfirmText}
+                    onChange={e => setResetConfirmText(e.target.value)}
+                    placeholder="RESET"
+                  />
+                </label>
+
+                <label>
+                  Administrator Password (Verification)
+                  <input
+                    type="password"
+                    required
+                    value={resetAdminPass}
+                    onChange={e => setResetAdminPass(e.target.value)}
+                    placeholder="Enter your admin password"
+                  />
+                </label>
+
+                <button
+                  className="primary full"
+                  style={{ background: '#b84f5c' }}
+                  disabled={busy || resetConfirmText.trim().toUpperCase() !== 'RESET' || !resetAdminPass}
+                >
+                  {busy ? 'Backing up & Resetting…' : 'Download Backup & Reset DB'}
                 </button>
               </form>
             )}
