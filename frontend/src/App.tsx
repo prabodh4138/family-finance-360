@@ -15,6 +15,11 @@ import {
 const money = (value: number | string) =>
   new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 2 }).format(Number(value || 0));
 
+const resolveSelectedId = (current: string, list: { id: string }[], fallbackToFirst = true): string => {
+  if (current && list.some(item => item.id === current)) return current;
+  return fallbackToFirst && list.length ? list[0].id : '';
+};
+
 const palette = ['#2f8f67', '#e5a64b', '#7b8fe8', '#d77d83', '#8854d0', '#20bf6b', '#fa8231', '#4b6584'];
 
 const FINANCIAL_TIPS = [
@@ -220,16 +225,22 @@ export default function App() {
       setLoans(l);
       setFamilies(fams);
 
-      // Defaults
-      if (!txAccount && a.length) setTxAccount(a[0].id);
-      if (!statementAccount && a.length) setStatementAccount(a[0].id);
-      if (!transferFrom && a.length) setTransferFrom(a[0].id);
-      if (!transferTo && a.length > 1) setTransferTo(a[1].id);
-      if (!loanAccount && a.length) setLoanAccount(a[0].id);
-      if (!loanRepayAccount && a.length) setLoanRepayAccount(a[0].id);
-      if (!txMember && m.length) setTxMember(m[0].id);
-      if (!loanMember && m.length) setLoanMember(m[0].id);
-      if (!loanRepayMember && m.length) setLoanRepayMember(m[0].id);
+      // Reconcile active selections so deleted/reset/switched-family IDs never go stale
+      const validTxAcc = resolveSelectedId(txAccount, a);
+      const validFromAcc = resolveSelectedId(transferFrom, a);
+      const validToAcc = transferTo && transferTo !== validFromAcc && a.some(x => x.id === transferTo)
+        ? transferTo
+        : (a.find(x => x.id !== validFromAcc)?.id || '');
+      setTxAccount(validTxAcc);
+      setStatementAccount(resolveSelectedId(statementAccount, a));
+      setTransferFrom(validFromAcc);
+      setTransferTo(validToAcc);
+      setLoanAccount(resolveSelectedId(loanAccount, a));
+      setLoanRepayAccount(resolveSelectedId(loanRepayAccount, a));
+      setTxMember(prev => (prev ? resolveSelectedId(prev, m, false) : ''));
+      setLoanMember(resolveSelectedId(loanMember, m));
+      setLoanRepayMember(prev => (prev ? resolveSelectedId(prev, m, false) : ''));
+      setTxCategory(prev => (prev ? resolveSelectedId(prev, c, false) : ''));
 
       await fetchFilteredTransactions();
 
@@ -479,8 +490,41 @@ export default function App() {
     setUserProfile(null);
     setMembers([]);
     setAccounts([]);
+    setCategories([]);
     setTransactions([]);
     setSummary(null);
+    setBudgets([]);
+    setSavingsGoals([]);
+    setLoans([]);
+    setFamilies([]);
+    setTxAccount('');
+    setTxMember('');
+    setTxCategory('');
+    setStatementAccount('');
+    setTransferFrom('');
+    setTransferTo('');
+    setLoanAccount('');
+    setLoanRepayAccount('');
+    setLoanMember('');
+    setLoanRepayMember('');
+    setMemberTargetFamilyId('');
+    setError('');
+  }
+
+  function openAddTransactionModal(defaultType?: 'income' | 'expense') {
+    const nextType = defaultType || txType;
+    if (defaultType) setTxType(defaultType);
+    setEditingTx(null);
+    setTxAmount('');
+    setTxDescription('');
+    setTxAccount(resolveSelectedId(txAccount, accounts));
+    setTxMember(prev => (prev ? resolveSelectedId(prev, members, false) : ''));
+    setTxCategory(prev => (prev && categories.some(c => c.id === prev && c.transaction_type === nextType) ? prev : ''));
+    setTxDate(new Date().toISOString().slice(0, 16));
+    setAddingCategoryInline(false);
+    setNewCategoryName('');
+    setError('');
+    setModal('transaction');
   }
 
   // 1. Transaction Save (Checking balance beforehand for expenses)
@@ -489,9 +533,21 @@ export default function App() {
     setBusy(true);
     setError('');
 
+    const resolvedAccId = resolveSelectedId(txAccount, accounts);
+    if (!resolvedAccId) {
+      setError('No active household account found. Please create an account first.');
+      setBusy(false);
+      return;
+    }
+    if (resolvedAccId !== txAccount) setTxAccount(resolvedAccId);
+
+    const resolvedMemberId = txMember ? (resolveSelectedId(txMember, members, false) || null) : null;
+    const validCats = categories.filter(c => c.transaction_type === txType);
+    const resolvedCategoryId = txCategory ? (resolveSelectedId(txCategory, validCats, false) || null) : null;
+
     // Pre-check for non-negative balance
     if (txType === 'expense') {
-      const acc = accounts.find(a => a.id === txAccount);
+      const acc = accounts.find(a => a.id === resolvedAccId);
       if (acc && Number(acc.current_balance) < Number(txAmount)) {
         setError(`Account balance cannot be negative. "${acc.name}" only has available balance ${money(acc.current_balance)}, cannot debit ${money(txAmount)}.`);
         setBusy(false);
@@ -502,9 +558,9 @@ export default function App() {
     try {
       if (modal === 'edit_transaction' && editingTx) {
         await api.editTransaction(editingTx.id, {
-          account_id: txAccount,
-          member_id: txMember || null,
-          category_id: txCategory || null,
+          account_id: resolvedAccId,
+          member_id: resolvedMemberId,
+          category_id: resolvedCategoryId,
           transaction_type: txType,
           amount: txAmount,
           description: txDescription.trim(),
@@ -513,9 +569,9 @@ export default function App() {
         notifySuccess('Transaction updated.');
       } else {
         await api.addTransaction({
-          account_id: txAccount,
-          member_id: txMember || null,
-          category_id: txCategory || null,
+          account_id: resolvedAccId,
+          member_id: resolvedMemberId,
+          category_id: resolvedCategoryId,
           transaction_type: txType,
           amount: txAmount,
           description: txDescription.trim(),
@@ -597,14 +653,16 @@ export default function App() {
   // 3. Loan Creation (with Account debit / credit, Member attribution, and Date Selection)
   async function saveLoan(e: React.FormEvent) {
     e.preventDefault();
-    if (!loanAccount) {
-      setError('Please select an account for this loan.');
+    const resolvedLoanAccId = resolveSelectedId(loanAccount, accounts);
+    if (!resolvedLoanAccId) {
+      setError('Please select a valid account for this loan.');
       return;
     }
+    const resolvedLoanMemberId = loanMember ? (resolveSelectedId(loanMember, members, false) || null) : null;
 
     // If lent, verify balance is available
     if (loanType === 'lent') {
-      const acc = accounts.find(a => a.id === loanAccount);
+      const acc = accounts.find(a => a.id === resolvedLoanAccId);
       if (acc && Number(acc.current_balance) < Number(loanPrincipal)) {
         setError(`Cannot lend ${money(loanPrincipal)}. Account "${acc.name}" only has available balance ${money(acc.current_balance)}.`);
         return;
@@ -618,14 +676,14 @@ export default function App() {
         person_name: loanPerson.trim(),
         loan_type: loanType,
         principal_amount: loanPrincipal,
-        account_id: loanAccount,
-        member_id: loanMember || null,
+        account_id: resolvedLoanAccId,
+        member_id: resolvedLoanMemberId,
         loan_date: loanDate ? new Date(loanDate).toISOString() : undefined,
         due_date: loanDueDate ? new Date(loanDueDate).toISOString() : undefined,
         description: loanDesc.trim() || undefined,
       });
-      const selectedAccObj = accounts.find(a => a.id === loanAccount);
-      const memberObj = members.find(m => m.id === loanMember);
+      const selectedAccObj = accounts.find(a => a.id === resolvedLoanAccId);
+      const memberObj = members.find(m => m.id === resolvedLoanMemberId);
       notifySuccess(
         loanType === 'lent'
           ? `Loan recorded to ${loanPerson.trim()}. Debited ${money(loanPrincipal)} from ${selectedAccObj?.name || 'account'} (${memberObj?.name || 'Family'}).`
@@ -649,10 +707,12 @@ export default function App() {
   // 4. Loan Repayment (Credited to member/account of choice with date)
   async function saveLoanRepayment(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedLoan || !loanRepayAccount) return;
+    const resolvedRepayAccId = resolveSelectedId(loanRepayAccount, accounts);
+    if (!selectedLoan || !resolvedRepayAccId) return;
+    const resolvedRepayMemberId = loanRepayMember ? (resolveSelectedId(loanRepayMember, members, false) || null) : null;
 
     if (selectedLoan.loan_type === 'borrowed') {
-      const acc = accounts.find(a => a.id === loanRepayAccount);
+      const acc = accounts.find(a => a.id === resolvedRepayAccId);
       if (acc && Number(acc.current_balance) < Number(loanRepayAmount)) {
         setError(`Insufficient balance. Account "${acc.name}" only has ${money(acc.current_balance)}, cannot repay ${money(loanRepayAmount)}.`);
         return;
@@ -664,13 +724,13 @@ export default function App() {
     try {
       await api.recordLoanRepayment(selectedLoan.id, {
         amount: loanRepayAmount,
-        account_id: loanRepayAccount,
-        member_id: loanRepayMember || null,
+        account_id: resolvedRepayAccId,
+        member_id: resolvedRepayMemberId,
         repayment_date: loanRepayDate ? new Date(loanRepayDate).toISOString() : undefined,
         notes: loanRepayNotes.trim() || undefined,
       });
-      const accObj = accounts.find(a => a.id === loanRepayAccount);
-      const memObj = members.find(m => m.id === loanRepayMember);
+      const accObj = accounts.find(a => a.id === resolvedRepayAccId);
+      const memObj = members.find(m => m.id === resolvedRepayMemberId);
       notifySuccess(
         selectedLoan.loan_type === 'lent'
           ? `Repayment of ${money(loanRepayAmount)} received from ${selectedLoan.person_name} and credited to ${accObj?.name || 'account'}${memObj ? ` for ${memObj.name}` : ''}.`
@@ -1248,13 +1308,7 @@ export default function App() {
               </button>
               <button
                 className="primary"
-                onClick={() => {
-                  setEditingTx(null);
-                  setTxAmount('');
-                  setTxDescription('');
-                  setTxDate(new Date().toISOString().slice(0, 16));
-                  setModal('transaction');
-                }}
+                onClick={() => openAddTransactionModal()}
               >
                 <Plus size={16} /> Add transaction
               </button>
@@ -1310,27 +1364,13 @@ export default function App() {
                 <div className="greeting-actions">
                   <button
                     className="greeting-btn primary-light"
-                    onClick={() => {
-                      setEditingTx(null);
-                      setTxType('expense');
-                      setTxAmount('');
-                      setTxDescription('');
-                      setTxDate(new Date().toISOString().slice(0, 16));
-                      setModal('transaction');
-                    }}
+                    onClick={() => openAddTransactionModal('expense')}
                   >
                     <Plus size={14} /> Add Expense
                   </button>
                   <button
                     className="greeting-btn"
-                    onClick={() => {
-                      setEditingTx(null);
-                      setTxType('income');
-                      setTxAmount('');
-                      setTxDescription('');
-                      setTxDate(new Date().toISOString().slice(0, 16));
-                      setModal('transaction');
-                    }}
+                    onClick={() => openAddTransactionModal('income')}
                   >
                     <ArrowDownLeft size={14} /> Add Income
                   </button>
@@ -1381,13 +1421,7 @@ export default function App() {
                   </button>
                   <button
                     className="primary"
-                    onClick={() => {
-                      setEditingTx(null);
-                      setTxAmount('');
-                      setTxDescription('');
-                      setTxDate(new Date().toISOString().slice(0, 16));
-                      setModal('transaction');
-                    }}
+                    onClick={() => openAddTransactionModal()}
                   >
                     <Plus size={15} /> Add Transaction
                   </button>
@@ -1821,13 +1855,7 @@ export default function App() {
                   </a>
                   <button
                     className="primary btn-sm"
-                    onClick={() => {
-                      setEditingTx(null);
-                      setTxAmount('');
-                      setTxDescription('');
-                      setTxDate(new Date().toISOString().slice(0, 16));
-                      setModal('transaction');
-                    }}
+                    onClick={() => openAddTransactionModal()}
                   >
                     <Plus size={14} /> Add transaction
                   </button>
@@ -2837,14 +2865,24 @@ export default function App() {
                   <button
                     type="button"
                     className={txType === 'expense' ? 'selected expense' : ''}
-                    onClick={() => setTxType('expense')}
+                    onClick={() => {
+                      setTxType('expense');
+                      if (txCategory && !categories.some(c => c.id === txCategory && c.transaction_type === 'expense')) {
+                        setTxCategory('');
+                      }
+                    }}
                   >
                     Expense
                   </button>
                   <button
                     type="button"
                     className={txType === 'income' ? 'selected income' : ''}
-                    onClick={() => setTxType('income')}
+                    onClick={() => {
+                      setTxType('income');
+                      if (txCategory && !categories.some(c => c.id === txCategory && c.transaction_type === 'income')) {
+                        setTxCategory('');
+                      }
+                    }}
                   >
                     Income
                   </button>
@@ -2852,7 +2890,11 @@ export default function App() {
 
                 <label>
                   Account (Debited / Credited)
-                  <select required value={txAccount} onChange={e => setTxAccount(e.target.value)}>
+                  <select
+                    required
+                    value={resolveSelectedId(txAccount, accounts)}
+                    onChange={e => setTxAccount(e.target.value)}
+                  >
                     {accounts.map(a => (
                       <option key={a.id} value={a.id}>
                         {a.name} — Available: {money(a.current_balance)}
@@ -2872,9 +2914,9 @@ export default function App() {
                     onChange={e => setTxAmount(e.target.value)}
                     placeholder="0.00"
                   />
-                  {txType === 'expense' && txAccount && (
+                  {txType === 'expense' && accounts.length > 0 && (
                     <small style={{ color: '#74867b' }}>
-                      Balance cannot be negative. Max allowed: {money(accounts.find(a => a.id === txAccount)?.current_balance || 0)}
+                      Balance cannot be negative. Max allowed: {money(accounts.find(a => a.id === resolveSelectedId(txAccount, accounts))?.current_balance || 0)}
                     </small>
                   )}
                 </label>
@@ -2892,7 +2934,7 @@ export default function App() {
 
                 <label>
                   Family Member
-                  <select value={txMember} onChange={e => setTxMember(e.target.value)}>
+                  <select value={resolveSelectedId(txMember, members, false)} onChange={e => setTxMember(e.target.value)}>
                     <option value="">Household / Shared</option>
                     {members.map(m => <option key={m.id} value={m.id}>{m.name} ({m.relationship_label})</option>)}
                   </select>
@@ -2909,7 +2951,10 @@ export default function App() {
                       {addingCategoryInline ? 'Cancel' : '+ New category'}
                     </button>
                   </div>
-                  <select value={txCategory} onChange={e => setTxCategory(e.target.value)}>
+                  <select
+                    value={resolveSelectedId(txCategory, categories.filter(c => c.transaction_type === txType), false)}
+                    onChange={e => setTxCategory(e.target.value)}
+                  >
                     <option value="">Uncategorized</option>
                     {categories
                       .filter(c => c.transaction_type === txType)
@@ -3095,7 +3140,7 @@ export default function App() {
 
                 <label>
                   Account {loanType === 'lent' ? 'to Debit' : 'to Credit'}
-                  <select required value={loanAccount} onChange={e => setLoanAccount(e.target.value)}>
+                  <select required value={resolveSelectedId(loanAccount, accounts)} onChange={e => setLoanAccount(e.target.value)}>
                     {accounts.map(a => (
                       <option key={a.id} value={a.id}>
                         {a.name} · {a.member_name ? `Owner: ${a.member_name}` : 'Shared/Joint'} — Available: {money(a.current_balance)}
@@ -3186,7 +3231,7 @@ export default function App() {
 
                 <label>
                   {selectedLoan?.loan_type === 'lent' ? 'Account to Credit (Deposit into)' : 'Account to Debit (Pay from)'}
-                  <select required value={loanRepayAccount} onChange={e => setLoanRepayAccount(e.target.value)}>
+                  <select required value={resolveSelectedId(loanRepayAccount, accounts)} onChange={e => setLoanRepayAccount(e.target.value)}>
                     {accounts.map(a => (
                       <option key={a.id} value={a.id}>
                         {a.name} · {a.member_name ? `Owner: ${a.member_name}` : 'Shared/Joint'} — Available: {money(a.current_balance)}
