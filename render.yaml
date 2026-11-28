@@ -30,7 +30,7 @@ services:
       - key: ACCESS_TOKEN_EXPIRE_MINUTES
         value: 10080 # 7 days for convenient family use
       - key: CORS_ORIGINS
-        value: http://localhost:5173,https://family-finance-360-frontend.onrender.com
+        value: http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173,https://family-finance-360-frontend.onrender.com
 
   # -------------------------------------------------------------
   # 2. Frontend Static Site (React + Vite PWA) - Global CDN
@@ -47,5 +47,4 @@ services:
         destination: /index.html
     envVars:
       - key: VITE_API_BASE_URL
-        sync: false
-        # Set to: https://family-finance-360-backend.onrender.com/api/v1
+        value: https://family-finance-360-backend.onrender.com/api/v1

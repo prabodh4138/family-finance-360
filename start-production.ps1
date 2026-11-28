@@ -17,12 +17,12 @@ npm run build
 
 # 3. Start services
 Write-Host "`n[3/3] Launching production servers..." -ForegroundColor Green
-$BackendProc = Start-Process -FilePath "$Root\backend\.venv\Scripts\python.exe" -ArgumentList "-m uvicorn app.main:app --host 127.0.0.1 --port 8000" -WorkingDirectory "$Root\backend" -PassThru
-$FrontendProc = Start-Process -FilePath "npm" -ArgumentList "run preview -- --host 127.0.0.1 --port 5173" -WorkingDirectory "$Root\frontend" -PassThru
+$BackendProc = Start-Process -FilePath "$Root\backend\.venv\Scripts\python.exe" -ArgumentList "-m uvicorn app.main:app --host 0.0.0.0 --port 8000" -WorkingDirectory "$Root\backend" -PassThru
+$FrontendProc = Start-Process -FilePath "npm" -ArgumentList "run preview -- --host 0.0.0.0 --port 5173" -WorkingDirectory "$Root\frontend" -PassThru
 
 Write-Host "`n========================================================" -ForegroundColor Green
 Write-Host "  Application is ready for production use!" -ForegroundColor Green
-Write-Host "  Web App:       http://localhost:5173" -ForegroundColor White
+Write-Host "  Web App:       http://localhost:5173 (or http://127.0.0.1:5173)" -ForegroundColor White
 Write-Host "  API Service:   http://localhost:8000" -ForegroundColor White
 Write-Host "  API Docs:      http://localhost:8000/docs" -ForegroundColor White
 Write-Host "========================================================" -ForegroundColor Green

@@ -7,7 +7,7 @@ class Settings(BaseSettings):
     database_url: str
     jwt_secret_key: str
     access_token_expire_minutes: int = 20
-    cors_origins: str = "http://localhost:5173"
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173,https://family-finance-360-frontend.onrender.com"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

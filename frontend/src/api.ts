@@ -1,4 +1,23 @@
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1';
+function getApiBase(): string {
+  const envUrl = import.meta.env.VITE_API_BASE_URL;
+  if (typeof window !== 'undefined') {
+    const host = window.location.hostname;
+    // When running on Render Cloud frontend
+    if (host.includes('onrender.com')) {
+      if (envUrl && !envUrl.includes('localhost') && !envUrl.includes('127.0.0.1')) {
+        return envUrl;
+      }
+      return 'https://family-finance-360-backend.onrender.com/api/v1';
+    }
+    // When running locally via 127.0.0.1 or LAN IP
+    if (host && host !== 'localhost') {
+      return `${window.location.protocol}//${host}:8000/api/v1`;
+    }
+  }
+  return envUrl || 'http://localhost:8000/api/v1';
+}
+
+const API_BASE = getApiBase();
 
 export function getToken() {
   return localStorage.getItem('ff360_access_token');
@@ -6,20 +25,31 @@ export function getToken() {
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getToken();
-  const response = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...options.headers,
-    },
-  });
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new Error(body.detail || `Request failed (${response.status})`);
+  try {
+    const response = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...options.headers,
+      },
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.detail || `Request failed (${response.status})`);
+    }
+    if (response.status === 204) return undefined as T;
+    return response.json() as Promise<T>;
+  } catch (err: any) {
+    if (err.name === 'TypeError' && (err.message === 'Failed to fetch' || err.message.includes('fetch'))) {
+      if (typeof window !== 'undefined' && window.location.hostname.includes('onrender.com')) {
+        throw new Error('Unable to connect to the backend server. The cloud server may be waking up (takes ~30-50 seconds on free tier). Please wait a moment and try again.');
+      } else {
+        throw new Error(`Unable to connect to backend server at ${API_BASE}. Please ensure your backend is running (run-production.bat or uvicorn).`);
+      }
+    }
+    throw err;
   }
-  if (response.status === 204) return undefined as T;
-  return response.json() as Promise<T>;
 }
 
 export interface UserMe {
