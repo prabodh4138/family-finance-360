@@ -52,7 +52,7 @@ if ($BuildApk) {
     try {
         flutter pub get
         if ($LASTEXITCODE -ne 0) { throw "flutter pub get failed" }
-        flutter build apk --release --split-per-abi --obfuscate --split-debug-info=build/app/symbols
+        flutter build apk --release --split-per-abi --split-debug-info=build/app/symbols
         if ($LASTEXITCODE -ne 0) { throw "flutter build apk --release --split-per-abi failed" }
         $apkDir = Join-Path $mobileRoot "build\app\outputs\flutter-apk"
         Write-Host "Optimized split APKs built successfully in $apkDir :" -ForegroundColor Green

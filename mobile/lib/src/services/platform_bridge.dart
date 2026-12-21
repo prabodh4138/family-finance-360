@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'package:flutter/services.dart';
 
 class AppVersionMeta {
@@ -38,57 +37,6 @@ class PlatformBridge {
       versionName: '1.0.0',
       packageName: 'com.familyfinance360',
     );
-  }
-
-  static Future<String> downloadApk(
-    String url, {
-    required void Function(double progress) onProgress,
-  }) async {
-    final meta = await getAppVersion();
-    final baseDir = meta.filesDir ?? Directory.systemTemp.path;
-    final updateDir = Directory('$baseDir/updates');
-    if (!await updateDir.exists()) {
-      await updateDir.create(recursive: true);
-    }
-    final targetPath = '${updateDir.path}/family-finance-360-update.apk';
-    final file = File(targetPath);
-
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 25);
-    try {
-      final uri = Uri.parse(url);
-      final req = await client.getUrl(uri);
-      final resp = await req.close();
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        throw Exception('APK download failed with HTTP ${resp.statusCode}');
-      }
-
-      final totalBytes = resp.contentLength;
-      var received = 0;
-      final sink = file.openWrite();
-      try {
-        await for (final chunk in resp) {
-          sink.add(chunk);
-          received += chunk.length;
-          if (totalBytes > 0) {
-            onProgress((received / totalBytes).clamp(0.0, 1.0));
-          } else {
-            onProgress(0.5);
-          }
-        }
-      } finally {
-        await sink.flush();
-        await sink.close();
-      }
-      onProgress(1.0);
-      return targetPath;
-    } finally {
-      client.close();
-    }
-  }
-
-  static Future<String> installApk(String filePath) async {
-    final res = await _channel.invokeMethod<String>('installApk', {'path': filePath});
-    return res ?? 'launched';
   }
 
   static Future<void> openUrl(String url) async {

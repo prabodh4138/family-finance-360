@@ -22,14 +22,11 @@ class UpdateRequiredScreen extends StatefulWidget {
 }
 
 class _UpdateRequiredScreenState extends State<UpdateRequiredScreen> {
-  bool _downloading = false;
-  double _progress = 0.0;
-  String? _downloadedApkPath;
   String? _statusNote;
   String? _errorText;
   bool _checking = false;
 
-  Future<void> _downloadAndInstall() async {
+  Future<void> _openUpdateDownload() async {
     final url = widget.updateInfo.downloadUrl;
     if (url == null || url.trim().isEmpty) {
       setState(() => _errorText = 'Update download URL is missing. Contact the developer/admin.');
@@ -37,51 +34,16 @@ class _UpdateRequiredScreenState extends State<UpdateRequiredScreen> {
     }
 
     setState(() {
-      _downloading = true;
       _errorText = null;
-      _statusNote = 'Downloading Family Finance 360 v${widget.updateInfo.latestVersionName}...';
+      _statusNote =
+          'Opening download page for Family Finance 360 v${widget.updateInfo.latestVersionName} in your browser. Install the updated APK and reopen the app.';
     });
 
     try {
-      final path = await PlatformBridge.downloadApk(
-        url,
-        onProgress: (p) {
-          if (mounted) setState(() => _progress = p);
-        },
-      );
-      if (!mounted) return;
-      setState(() {
-        _downloadedApkPath = path;
-        _downloading = false;
-      });
-      await _triggerInstaller(path);
+      await PlatformBridge.openUrl(url);
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _downloading = false;
-        _errorText = 'Direct download failed ($e). Try opening the download link in browser below.';
-      });
-    }
-  }
-
-  Future<void> _triggerInstaller(String path) async {
-    setState(() => _errorText = null);
-    try {
-      final status = await PlatformBridge.installApk(path);
-      if (!mounted) return;
-      if (status == 'needs_permission') {
-        setState(() {
-          _statusNote =
-              'Please allow "Install unknown apps" for Family Finance 360 in Android Settings, then return and tap Install Downloaded Update.';
-        });
-      } else {
-        setState(() {
-          _statusNote = 'Android installer opened. Complete installation to launch the updated version.';
-        });
-      }
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _errorText = 'Unable to launch APK installer: $e');
+      setState(() => _errorText = 'Could not open browser ($e). Open: $url');
     }
   }
 
@@ -201,16 +163,6 @@ class _UpdateRequiredScreenState extends State<UpdateRequiredScreen> {
                           ),
                         ),
                       ],
-                      if (_downloading) ...[
-                        const SizedBox(height: 16),
-                        LinearProgressIndicator(value: _progress > 0 ? _progress : null),
-                        const SizedBox(height: 6),
-                        Text(
-                          'Downloading APK (${(_progress * 100).toStringAsFixed(0)}%)...',
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-                        ),
-                      ],
                       if (_statusNote != null) ...[
                         const SizedBox(height: 14),
                         Container(
@@ -241,40 +193,15 @@ class _UpdateRequiredScreenState extends State<UpdateRequiredScreen> {
                         ),
                       ],
                       const SizedBox(height: 20),
-                      if (_downloadedApkPath != null)
-                        FilledButton.icon(
-                          onPressed: () => _triggerInstaller(_downloadedApkPath!),
-                          icon: const Icon(Icons.install_mobile),
-                          label: const Text('Install Downloaded Update'),
-                          style: FilledButton.styleFrom(
-                            backgroundColor: AppColors.primary,
-                            padding: const EdgeInsets.symmetric(vertical: 14),
-                          ),
-                        )
-                      else
-                        FilledButton.icon(
-                          onPressed: _downloading ? null : _downloadAndInstall,
-                          icon: const Icon(Icons.download),
-                          label: Text(_downloading ? 'Downloading Update...' : 'Download & Update App'),
-                          style: FilledButton.styleFrom(
-                            backgroundColor: AppColors.primary,
-                            padding: const EdgeInsets.symmetric(vertical: 14),
-                          ),
+                      FilledButton.icon(
+                        onPressed: _openUpdateDownload,
+                        icon: const Icon(Icons.open_in_browser),
+                        label: const Text('Download & Update App'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: AppColors.primary,
+                          padding: const EdgeInsets.symmetric(vertical: 14),
                         ),
-                      if (info.downloadUrl != null && info.downloadUrl!.isNotEmpty) ...[
-                        const SizedBox(height: 10),
-                        OutlinedButton.icon(
-                          onPressed: () async {
-                            try {
-                              await PlatformBridge.openUrl(info.downloadUrl!);
-                            } catch (e) {
-                              if (mounted) setState(() => _errorText = 'Could not open browser: $e');
-                            }
-                          },
-                          icon: const Icon(Icons.open_in_browser),
-                          label: const Text('Open APK Link in Browser'),
-                        ),
-                      ],
+                      ),
                       const SizedBox(height: 10),
                       TextButton.icon(
                         onPressed: _checking
