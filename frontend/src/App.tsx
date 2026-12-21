@@ -1,16 +1,23 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Activity, ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Bell, BookOpen,
-  Calendar, CheckCircle2, ChevronDown, CreditCard, Download, Edit2,
+  Calendar, Camera, CheckCircle2, ChevronDown, CreditCard, Download, Edit2,
   LayoutDashboard, LogOut, Menu, Plus, Printer, ReceiptText, Search,
   ShieldCheck, Target, Trash2, Users, Wallet, X
 } from 'lucide-react';
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
 import {
-  api, type Account, type AccountStatement, type Budget, type Category,
+  api, getToken, type Account, type AccountStatement, type Budget, type Category,
   type Member, type Loan, type SavingsGoal, type Summary, type Transaction,
   type UserMe, type AuditLog, type FamilySummary, type AppRelease
 } from './api';
+import { ScreenshotImportModal } from './components/ScreenshotImportModal';
+import {
+  applyLiveUpdateNow,
+  checkRemoteLiveBuild,
+  CURRENT_LIVE_BUILD_ID,
+  shareOrDownloadText,
+} from './utils/liveUpdater';
 
 const money = (value: number | string) =>
   new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 2 }).format(Number(value || 0));
@@ -205,6 +212,47 @@ export default function App() {
   const [successMsg, setSuccessMsg] = useState('');
   const [busy, setBusy] = useState(false);
   const [mobileNav, setMobileNav] = useState(false);
+  const [showScreenshotModal, setShowScreenshotModal] = useState(false);
+  const [updatingLiveApp, setUpdatingLiveApp] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const runCheck = async () => {
+      const status = await checkRemoteLiveBuild();
+      if (active && status.updateAvailable && status.remoteBuildId) {
+        setUpdatingLiveApp(status.remoteBuildId);
+        setTimeout(() => {
+          applyLiveUpdateNow(status.remoteBuildId!);
+        }, 700);
+      }
+    };
+    runCheck();
+    const timer = window.setInterval(runCheck, 45000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') runCheck();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+
+  async function downloadCsvSecure(url: string, filename: string) {
+    try {
+      const currentToken = getToken();
+      const resp = await fetch(url, {
+        headers: currentToken ? { Authorization: `Bearer ${currentToken}` } : {},
+      });
+      if (!resp.ok) throw new Error(`Export failed (${resp.status})`);
+      const csvText = await resp.text();
+      shareOrDownloadText(filename, csvText, 'text/csv');
+      notifySuccess(`Exported ${filename}.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to export CSV');
+    }
+  }
 
   function notifySuccess(msg: string) {
     setSuccessMsg(msg);
@@ -794,15 +842,11 @@ export default function App() {
 
   function triggerBackupDownload(backupObj: Record<string, any>) {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const blob = new Blob([JSON.stringify(backupObj, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `family-finance-360-backup-${stamp}.json`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    shareOrDownloadText(
+      `family-finance-360-backup-${stamp}.json`,
+      JSON.stringify(backupObj, null, 2),
+      'application/json',
+    );
   }
 
   async function handleDownloadBackup() {
@@ -1309,6 +1353,13 @@ export default function App() {
             <div className="action-group">
               <button
                 className="secondary"
+                onClick={() => setShowScreenshotModal(true)}
+                title="Extract date-wise transactions from a PhonePe/UPI screenshot"
+              >
+                <Camera size={15} /> Scan Screenshot
+              </button>
+              <button
+                className="secondary"
                 onClick={() => openTransferModal()}
               >
                 <ArrowLeftRight size={15} /> Transfer funds
@@ -1321,6 +1372,12 @@ export default function App() {
               </button>
             </div>
           </div>
+
+          {updatingLiveApp && (
+            <div className="success-banner" style={{ background: '#10251D', color: '#fff', borderColor: '#236B49' }}>
+              <span>⚡ Applying new update pushed by developer (build {updatingLiveApp}, replacing {CURRENT_LIVE_BUILD_ID})…</span>
+            </div>
+          )}
 
           {successMsg && (
             <div className="success-banner">
@@ -1420,6 +1477,12 @@ export default function App() {
                   </div>
                 </div>
                 <div className="action-group">
+                  <button
+                    className="secondary"
+                    onClick={() => setShowScreenshotModal(true)}
+                  >
+                    <Camera size={14} /> Scan Screenshot
+                  </button>
                   <button
                     className="secondary"
                     onClick={() => openTransferModal()}
@@ -1671,14 +1734,18 @@ export default function App() {
                   <div className="action-group">
                     {statementData && (
                       <>
-                        <a
-                          href={api.exportStatementCsvUrl(statementAccount, statementFromDate, statementToDate)}
-                          download
+                        <button
+                          type="button"
                           className="secondary btn-sm"
-                          style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                          onClick={() =>
+                            downloadCsvSecure(
+                              api.exportStatementCsvUrl(statementAccount, statementFromDate, statementToDate),
+                              `statement_${statementFromDate}_to_${statementToDate}.csv`,
+                            )
+                          }
                         >
                           <Download size={14} /> Export statement CSV
-                        </a>
+                        </button>
                         <button className="secondary btn-sm" onClick={() => window.print()} title="Print bank statement">
                           <Printer size={14} /> Print
                         </button>
@@ -1852,14 +1919,25 @@ export default function App() {
                   <p className="muted">Search, filter, edit, or delete transactions.</p>
                 </div>
                 <div className="action-group">
-                  <a
-                    href={api.exportCsvUrl(selectedMonth)}
-                    download
+                  <button
+                    type="button"
                     className="secondary btn-sm"
-                    style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                    onClick={() => setShowScreenshotModal(true)}
+                  >
+                    <Camera size={14} /> Scan Screenshot
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary btn-sm"
+                    onClick={() =>
+                      downloadCsvSecure(
+                        api.exportCsvUrl(selectedMonth),
+                        `transactions_${selectedMonth || 'all'}.csv`,
+                      )
+                    }
                   >
                     <Download size={14} /> Export CSV
-                  </a>
+                  </button>
                   <button
                     className="primary btn-sm"
                     onClick={() => openAddTransactionModal()}
@@ -3961,6 +4039,19 @@ export default function App() {
             )}
           </section>
         </div>
+      )}
+
+      {showScreenshotModal && (
+        <ScreenshotImportModal
+          accounts={accounts}
+          members={members}
+          categories={categories}
+          onClose={() => setShowScreenshotModal(false)}
+          onImported={async (msg) => {
+            notifySuccess(msg);
+            await refresh();
+          }}
+        />
       )}
 
       {/* Mandatory Password Change on First Sign-in */}

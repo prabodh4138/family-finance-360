@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Inner golden ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F4C465"
+        android:strokeWidth="3.5"
+        android:pathData="M54,23 A31,31 0 1,0 54,85 A31,31 0 1,0 54,23 Z" />
+    <!-- Crisp Rupee (₹) symbol -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M39,34 L69,34 L69,39 L58.5,39 C60.5,41 61.7,43.5 62,46 L69,46 L69,50.5 L61.7,50.5 C60.6,56.5 55.6,60 48.5,60.2 L62.5,75 L55.5,75 L41,59.5 L41,55 L48,55 C52.8,55 55.7,53.1 56.5,50.5 L39,50.5 L39,46 L56.4,46 C55.8,42.5 52.8,40 48,40 L39,40 Z" />
+</vector>

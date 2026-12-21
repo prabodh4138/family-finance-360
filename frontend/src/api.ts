@@ -437,6 +437,11 @@ export const api = {
   },
   addTransaction: (payload: NewTransaction) =>
     request<Transaction>('/transactions', { method: 'POST', body: JSON.stringify(payload) }),
+  batchTransactions: (items: NewTransaction[]) =>
+    request<{ created_count: number; transactions: Transaction[] }>('/transactions/batch', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    }),
   editTransaction: (id: string, payload: Partial<NewTransaction>) =>
     request<Transaction>(`/transactions/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteTransaction: (id: string) => request<void>(`/transactions/${id}`, { method: 'DELETE' }),
