@@ -19,8 +19,8 @@ android {
         applicationId = "com.familyfinance360.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0-live"
+        versionCode = 2
+        versionName = "1.1.0-live"
         resourceConfigurations += listOf("en")
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
@@ -73,6 +73,7 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
     implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.1")
 }

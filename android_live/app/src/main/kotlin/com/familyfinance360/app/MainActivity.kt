@@ -4,7 +4,11 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
@@ -28,8 +32,13 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.exifinterface.media.ExifInterface
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import org.json.JSONArray
@@ -38,6 +47,9 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 class MainActivity : AppCompatActivity() {
 
@@ -66,10 +78,22 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        WindowCompat.setDecorFitsSystemWindows(window, true)
         buildLayout()
         setContentView(rootLayout)
 
         window.statusBarColor = Color.parseColor("#10251D")
+
+        // Ensure Android status bar, punch-hole cutout, bottom nav bar, and IME keyboard never overlap layouts
+        ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { v, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
+            v.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
 
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
@@ -83,6 +107,9 @@ class MainActivity : AppCompatActivity() {
             cacheMode = WebSettings.LOAD_DEFAULT
             useWideViewPort = true
             loadWithOverviewMode = true
+            textZoom = 100
+            setSupportZoom(false)
+            builtInZoomControls = false
             allowFileAccess = false
             allowContentAccess = true
             mediaPlaybackRequiresUserGesture = false
@@ -104,7 +131,6 @@ class MainActivity : AppCompatActivity() {
                 if (url.startsWith(DEFAULT_APP_URL)) {
                     return false
                 }
-                // External links (e.g. GitHub APK / help) open safely in system browser
                 return try {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                     true
@@ -170,7 +196,6 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        // Initial launch + immediate remote GitHub-push version check
         loadLiveApp()
         checkRemoteGitHubUpdate(forceReload = false)
     }
@@ -188,7 +213,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildLayout() {
-        rootLayout = FrameLayout(this)
+        rootLayout = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#10251D"))
+        }
 
         swipeRefresh = SwipeRefreshLayout(this).apply {
             setColorSchemeColors(Color.parseColor("#236B49"))
@@ -202,7 +229,6 @@ class MainActivity : AppCompatActivity() {
         swipeRefresh.addView(webView)
         rootLayout.addView(swipeRefresh)
 
-        // Emerald Splash / Live Update Overlay
         splashOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -229,7 +255,6 @@ class MainActivity : AppCompatActivity() {
         splashOverlay.addView(splashSubtitle)
         rootLayout.addView(splashOverlay)
 
-        // Retry Overlay for Offline / Waking Server
         errorOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -311,7 +336,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } catch (_: Exception) {
-                // Silent if offline; swipeRefresh stops smoothly if forced
             }
             if (forceReload) {
                 runOnUiThread {
@@ -325,7 +349,7 @@ class MainActivity : AppCompatActivity() {
     private fun applyFreshUpdate(newBuildId: String, isNewPush: Boolean) {
         if (isNewPush) {
             splashTitle.text = "Updating App..."
-            splashSubtitle.text = "Installing latest update pushed by developer ($newBuildId)"
+            splashSubtitle.text = "Applying latest update pushed by developer ($newBuildId)"
             splashOverlay.visibility = View.VISIBLE
         }
         webView.clearCache(true)
@@ -335,6 +359,119 @@ class MainActivity : AppCompatActivity() {
     private fun isTrustedOrigin(): Boolean {
         val current = webView.url ?: return false
         return current.startsWith(DEFAULT_APP_URL)
+    }
+
+    private fun loadOrientedBitmap(uri: Uri): Bitmap? {
+        val raw = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return null
+        val orientation = contentResolver.openInputStream(uri)?.use {
+            ExifInterface(it).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } ?: ExifInterface.ORIENTATION_NORMAL
+
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            else -> return raw
+        }
+        return Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+    }
+
+    /**
+     * Google ML Kit often misreads the Indian Rupee glyph '₹' as digit '7' (turning "₹40" into "740"
+     * and "+ ₹15,000" into "+ 715,000").
+     * Inspects the symbol's horizontal bar profile in the bitmap: '₹' has TWO strong horizontal bars
+     * across 0..52% height, whereas a real '7' has only ONE top bar (0..22%) and narrow diagonal middle ink.
+     */
+    private fun looksLikeRupeeSymbol(bitmap: Bitmap, box: Rect): Boolean {
+        val left = max(0, box.left - 1)
+        val top = max(0, box.top - 1)
+        val right = min(bitmap.width - 1, box.right + 1)
+        val bottom = min(bitmap.height - 1, box.bottom + 1)
+        val w = right - left + 1
+        val h = bottom - top + 1
+        if (w < 5 || h < 8) return false
+
+        fun lum(px: Int): Int {
+            return (0.299 * Color.red(px) + 0.587 * Color.green(px) + 0.114 * Color.blue(px)).toInt()
+        }
+
+        // Estimate background luminance from box corners
+        val bgLum = (
+            lum(bitmap.getPixel(left, top)) +
+                lum(bitmap.getPixel(right, top)) +
+                lum(bitmap.getPixel(left, bottom)) +
+                lum(bitmap.getPixel(right, bottom))
+            ) / 4
+
+        val rowDensities = FloatArray(h)
+        for (ry in 0 until h) {
+            var ink = 0
+            val py = top + ry
+            for (rx in 0 until w) {
+                if (abs(lum(bitmap.getPixel(left + rx, py)) - bgLum) > 36) {
+                    ink++
+                }
+            }
+            rowDensities[ry] = ink.toFloat() / w.toFloat()
+        }
+
+        val topEnd = max(1, (h * 0.24f).toInt())
+        val midStart = max(topEnd, (h * 0.24f).toInt())
+        val midEnd = min(h - 1, (h * 0.52f).toInt())
+
+        var maxTop = 0f
+        for (i in 0 until topEnd) maxTop = max(maxTop, rowDensities[i])
+
+        var maxMid = 0f
+        for (i in midStart..midEnd) maxMid = max(maxMid, rowDensities[i])
+
+        // Digit '7' has strong bar only near top (maxMid < 0.38); '₹' has TWO bars spanning >46% width.
+        return maxTop >= 0.45f && maxMid >= 0.45f
+    }
+
+    private fun extractCorrectedLineText(bitmap: Bitmap, line: Text.Line): String {
+        val box = line.boundingBox ?: return line.text
+        if (box.left < bitmap.width * 0.42f) {
+            return line.text
+        }
+        val rebuilt = StringBuilder()
+        val elements = line.elements
+        for (elIdx in elements.indices) {
+            val element = elements[elIdx]
+            if (elIdx > 0) rebuilt.append(' ')
+            val prevText = if (elIdx > 0) elements[elIdx - 1].text.trim() else ""
+            val symSb = StringBuilder()
+            val syms = element.symbols
+            for (i in syms.indices) {
+                val sym = syms[i]
+                val sTxt = sym.text
+                val nextChar = if (i + 1 < syms.size) {
+                    syms[i + 1].text.firstOrNull()
+                } else if (elIdx + 1 < elements.size) {
+                    elements[elIdx + 1].text.trim().firstOrNull()
+                } else {
+                    null
+                }
+                val atAmountStart = symSb.isEmpty() && (elIdx == 0 || prevText == "+" || prevText == "-")
+                val afterSignInSameElement = symSb.toString() == "+" || symSb.toString() == "-"
+                val isSuspectFirst =
+                    (sTxt == "7" || sTxt == "F" || sTxt == "f" || sTxt == "?" || sTxt == "t" || sTxt == "T" || sTxt == "r") &&
+                        (atAmountStart || afterSignInSameElement) &&
+                        (nextChar?.isDigit() == true)
+
+                if (isSuspectFirst && sym.boundingBox != null && looksLikeRupeeSymbol(bitmap, sym.boundingBox!!)) {
+                    symSb.append('₹')
+                } else {
+                    symSb.append(sTxt)
+                }
+            }
+            rebuilt.append(symSb.toString())
+        }
+        return rebuilt.toString().ifBlank { line.text }
     }
 
     inner class AndroidBridge {
@@ -397,14 +534,17 @@ class MainActivity : AppCompatActivity() {
         fun getBuildInfo(): String {
             val synced = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getString(KEY_SYNCED_BUILD_ID, "initial")
-            return "live-shell-1.0.0 ($synced)"
+            return "live-shell-1.1.0 ($synced)"
         }
     }
 
     private fun emitOcrJson(jsonObj: JSONObject) {
         val jsPayload = jsonObj.toString()
         webView.post {
-            webView.evaluateJavascript("window.__onAndroidOcrResult && window.__onAndroidOcrResult($jsPayload);", null)
+            webView.evaluateJavascript(
+                "window.__onAndroidOcrResult && window.__onAndroidOcrResult($jsPayload);",
+                null
+            )
         }
     }
 
@@ -428,20 +568,30 @@ class MainActivity : AppCompatActivity() {
                 emitOcrJson(JSONObject().put("canceled", true))
                 return
             }
-            try {
-                val uri = data.data!!
-                val image = InputImage.fromFilePath(this, uri)
-                val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-                recognizer.process(image)
-                    .addOnSuccessListener { visionText ->
-                        val linesArr = JSONArray()
-                        for (block in visionText.textBlocks) {
-                            for (line in block.lines) {
-                                val box = line.boundingBox
-                                if (box != null) {
+            val uri = data.data!!
+            ioExecutor.execute {
+                try {
+                    val bitmap = loadOrientedBitmap(uri)
+                    if (bitmap == null) {
+                        runOnUiThread {
+                            emitOcrJson(JSONObject().put("error", "Could not decode selected screenshot."))
+                        }
+                        return@execute
+                    }
+                    val image = InputImage.fromBitmap(bitmap, 0)
+                    val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                    recognizer.process(image)
+                        .addOnSuccessListener { visionText ->
+                            val linesArr = JSONArray()
+                            val correctedFull = StringBuilder()
+                            for (block in visionText.textBlocks) {
+                                for (line in block.lines) {
+                                    val box = line.boundingBox ?: continue
+                                    val correctedText = extractCorrectedLineText(bitmap, line)
+                                    correctedFull.append(correctedText).append('\n')
                                     linesArr.put(
                                         JSONObject()
-                                            .put("text", line.text)
+                                            .put("text", correctedText)
                                             .put("left", box.left)
                                             .put("top", box.top)
                                             .put("right", box.right)
@@ -449,24 +599,26 @@ class MainActivity : AppCompatActivity() {
                                     )
                                 }
                             }
+                            val payload = JSONObject()
+                                .put("imageWidth", bitmap.width)
+                                .put("imageHeight", bitmap.height)
+                                .put("fullText", correctedFull.toString())
+                                .put("lines", linesArr)
+                            emitOcrJson(payload)
                         }
-                        val payload = JSONObject()
-                            .put("imageWidth", image.width)
-                            .put("imageHeight", image.height)
-                            .put("fullText", visionText.text)
-                            .put("lines", linesArr)
-                        emitOcrJson(payload)
-                    }
-                    .addOnFailureListener { exc ->
-                        emitOcrJson(
-                            JSONObject().put(
-                                "error",
-                                exc.message ?: "Failed to scan screenshot. Try again in a moment."
+                        .addOnFailureListener { exc ->
+                            emitOcrJson(
+                                JSONObject().put(
+                                    "error",
+                                    exc.message ?: "Failed to scan screenshot. Try again in a moment."
+                                )
                             )
-                        )
+                        }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        emitOcrJson(JSONObject().put("error", e.message ?: "OCR initialization failed"))
                     }
-            } catch (e: Exception) {
-                emitOcrJson(JSONObject().put("error", e.message ?: "OCR initialization failed"))
+                }
             }
         }
     }

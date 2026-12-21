@@ -405,8 +405,20 @@ export const ScreenshotImportModal: React.FC<Props> = ({
                               />
                               <div style={{ flex: 1 }}>
                                 <div style={{ fontWeight: 700, fontSize: 14 }}>{item.description}</div>
-                                <div style={{ fontSize: 11, color: '#6b7b70' }}>
-                                  {item.dateRaw} · Detected: {item.detectedSignal}
+                                <div style={{ fontSize: 11, color: '#6b7b70', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                                  <span>{item.dateRaw}</span>
+                                  <span
+                                    style={{
+                                      padding: '1px 6px',
+                                      borderRadius: 4,
+                                      fontWeight: 700,
+                                      fontSize: 10,
+                                      background: item.transactionType === 'income' ? '#e6f5eb' : '#faebee',
+                                      color: item.transactionType === 'income' ? '#236B49' : '#B84F5C',
+                                    }}
+                                  >
+                                    {item.detectedSignal}
+                                  </span>
                                 </div>
                               </div>
                               <strong style={{ color: item.transactionType === 'income' ? '#236B49' : '#B84F5C' }}>

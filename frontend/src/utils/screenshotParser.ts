@@ -25,8 +25,9 @@ const RIGHT_META_RX =
   /^(debited from|credited to|paid via|received in|upi|failed|pending|processing)$/i;
 
 const CLOCK_RX = /^([01]?\d|2[0-3]):([0-5]\d)$/;
-const CURRENCY_AMT_RX = /([+-])?\s*(?:₹|Rs\.?|INR|र|F(?=\d))\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i;
+const CURRENCY_AMT_RX = /([+-])?\s*(?:₹|Rs\.?|INR|र|[FtT?](?=\d))\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i;
 const BARE_AMT_RX = /^([+-])?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)$/;
+const INVALID_INR_SEVEN_COMMA_RX = /^([+-])?\s*7(\d{2},\d{3}(?:\.\d{1,2})?)$/;
 
 const REL_HOURS_RX = /(\d+)\s*(?:hr|hrs|hour|hours)\s*ago/i;
 const REL_MINS_RX = /(\d+)\s*(?:min|mins|minute|minutes|sec|secs|second|seconds)\s*ago/i;
@@ -132,30 +133,75 @@ function parseDateExpression(text: string, anchor: Date): Date | null {
   return null;
 }
 
-function extractAmount(text: string, allowBare = false): { amount: number; isCredit: boolean | null } | null {
+function extractAmount(
+  text: string,
+  allowBare = false,
+): { amount: number; isCredit: boolean | null; realCurrency: boolean; inferredSeven: boolean; rawDigits: string } | null {
   const t = text.trim();
   if (!t) return null;
 
   const m = t.match(CURRENCY_AMT_RX);
   if (m) {
-    const val = Number(m[2].replace(/,/g, ''));
+    const rawDigits = m[2];
+    const val = Number(rawDigits.replace(/,/g, ''));
     if (Number.isFinite(val) && val > 0 && val <= 100_000_000) {
       const isCredit = m[1] === '+' ? true : m[1] === '-' ? false : null;
-      return { amount: val, isCredit };
+      return { amount: val, isCredit, realCurrency: true, inferredSeven: false, rawDigits };
+    }
+  }
+
+  // Catch PhonePe "+715,000" where ₹ was read as 7 before "15,000" (invalid INR grouping)
+  const sevenComma = t.match(INVALID_INR_SEVEN_COMMA_RX);
+  if (sevenComma) {
+    const rawDigits = sevenComma[2];
+    const val = Number(rawDigits.replace(/,/g, ''));
+    if (Number.isFinite(val) && val > 0) {
+      const isCredit = sevenComma[1] === '+' ? true : sevenComma[1] === '-' ? false : null;
+      return { amount: val, isCredit, realCurrency: false, inferredSeven: true, rawDigits };
     }
   }
 
   if (allowBare) {
     const bm = t.match(BARE_AMT_RX);
     if (bm) {
-      const val = Number(bm[2].replace(/,/g, ''));
+      const rawDigits = bm[2];
+      const val = Number(rawDigits.replace(/,/g, ''));
       if (Number.isFinite(val) && val > 0 && val <= 10_000_000) {
         const isCredit = bm[1] === '+' ? true : bm[1] === '-' ? false : null;
-        return { amount: val, isCredit };
+        return { amount: val, isCredit, realCurrency: false, inferredSeven: false, rawDigits };
       }
     }
   }
   return null;
+}
+
+/**
+ * If an entire UPI screenshot lost every '₹' symbol and ML Kit misread '₹' as a leading '7'
+ * across the bare amount rows (e.g. "740", "730", "770", "710", "+715,000"), strip that leading '7'.
+ */
+function stripConsistentLeadingSevenMisread(
+  candidates: Array<{ draft: ParsedTransactionDraft; realCurrency: boolean; inferredSeven: boolean; rawDigits: string }>,
+): ParsedTransactionDraft[] {
+  if (candidates.length >= 2) {
+    const anyRealCurrency = candidates.some((c) => c.realCurrency);
+    const bareRows = candidates.filter((c) => !c.realCurrency && !c.inferredSeven);
+    const allStartWithSeven =
+      bareRows.every((c) => /^7[1-9]\d*(?:,\d{3})*(?:\.\d{1,2})?$/.test(c.rawDigits)) &&
+      (candidates.some((c) => c.inferredSeven) || bareRows.length >= 2);
+
+    if (!anyRealCurrency && allStartWithSeven) {
+      return candidates.map((c) => {
+        if (c.inferredSeven) return c.draft;
+        const fixedDigits = c.rawDigits.slice(1).replace(/,/g, '');
+        const fixedAmt = Number(fixedDigits);
+        if (Number.isFinite(fixedAmt) && fixedAmt > 0) {
+          return { ...c.draft, amount: fixedAmt };
+        }
+        return c.draft;
+      });
+    }
+  }
+  return candidates.map((c) => c.draft);
 }
 
 export function parseOcrScreenshotResult(
@@ -247,17 +293,28 @@ export function parseOcrScreenshotResult(
     if (bestIdx >= 0) assignedRight[bestIdx].push(rLine);
   }
 
-  const items: ParsedTransactionDraft[] = [];
+  const rawCandidates: Array<{
+    draft: ParsedTransactionDraft;
+    realCurrency: boolean;
+    inferredSeven: boolean;
+    rawDigits: string;
+  }> = [];
   clusters.forEach((leftCluster, idx) => {
     const rightCluster = assignedRight[idx];
     let amount: number | null = null;
     let isCredit: boolean | null = null;
+    let realCurrency = false;
+    let inferredSeven = false;
+    let rawDigits = '';
 
     for (const r of rightCluster) {
       const res = extractAmount(r.text, true);
       if (res) {
         amount = res.amount;
         isCredit = isCredit ?? res.isCredit;
+        realCurrency = res.realCurrency;
+        inferredSeven = res.inferredSeven;
+        rawDigits = res.rawDigits;
         break;
       }
     }
@@ -267,6 +324,9 @@ export function parseOcrScreenshotResult(
         if (res) {
           amount = res.amount;
           isCredit = isCredit ?? res.isCredit;
+          realCurrency = res.realCurrency;
+          inferredSeven = res.inferredSeven;
+          rawDigits = res.rawDigits;
           break;
         }
       }
@@ -294,7 +354,7 @@ export function parseOcrScreenshotResult(
       .toLowerCase();
 
     let txType: 'expense' | 'income' = 'expense';
-    let signal = 'Paid / Debited';
+    let signal = 'Debited (Expense)';
     if (
       isCredit === true ||
       joined.includes('credited') ||
@@ -303,7 +363,7 @@ export function parseOcrScreenshotResult(
       joined.includes('cashback')
     ) {
       txType = 'income';
-      signal = isCredit === true ? 'Credited (+₹)' : 'Received / Credited';
+      signal = isCredit === true ? 'Credited (+₹ Income)' : 'Credited (Income)';
     }
 
     let description = descParts.join(' ').replace(/\s+/g, ' ').trim();
@@ -311,21 +371,28 @@ export function parseOcrScreenshotResult(
     if (description.length > 220) description = description.slice(0, 220);
 
     const finalDate = txDate ?? anchor;
-    items.push({
-      id: `ocr_${idx}_${Date.now()}`,
-      selected: true,
-      transactionType: txType,
-      amount,
-      description,
-      dateYmd: toYmdLocal(finalDate),
-      dateTimeIso: finalDate.toISOString(),
-      dateRaw: dateRaw || 'Today',
-      detectedSignal: signal,
-      accountId: '',
-      memberId: '',
-      categoryId: '',
+    rawCandidates.push({
+      realCurrency,
+      inferredSeven,
+      rawDigits,
+      draft: {
+        id: `ocr_${idx}_${Date.now()}`,
+        selected: true,
+        transactionType: txType,
+        amount,
+        description,
+        dateYmd: toYmdLocal(finalDate),
+        dateTimeIso: finalDate.toISOString(),
+        dateRaw: dateRaw || 'Today',
+        detectedSignal: signal,
+        accountId: '',
+        memberId: '',
+        categoryId: '',
+      },
     });
   });
+
+  const items = stripConsistentLeadingSevenMisread(rawCandidates);
 
   if (items.length === 0 && scan.fullText?.trim()) {
     return parsePlainReceiptText(scan.fullText, anchor);
