@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import time as time_mod
 import uuid
 from datetime import datetime, timezone, time, timedelta
 from decimal import Decimal
@@ -16,7 +17,7 @@ from app.core.security import (
 )
 from app.models.entities import (
     User, Household, FamilyMember, Account, Transaction, AuditLog,
-    Category, Budget, SavingsGoal, Loan, TransactionType, PasswordResetOTP
+    Category, Budget, SavingsGoal, Loan, TransactionType, PasswordResetOTP, AppRelease
 )
 from app.schemas.api import (
     RegisterIn, LoginIn, TokenOut, UserMeOut, ChangePasswordIn,
@@ -32,7 +33,8 @@ from app.schemas.api import (
     AccountStatementOut, StatementEntryOut,
     HouseholdUpdateIn, AuditLogOut,
     AdminResetDatabaseIn, AdminResetDatabaseOut, AdminRestoreBackupIn,
-    FamilySummaryOut, FamilyCreateIn, SwitchFamilyIn
+    FamilySummaryOut, FamilyCreateIn, SwitchFamilyIn,
+    AppReleaseIn, AppReleaseOut, AppVersionCheckOut
 )
 from app.api.deps import current_user, current_household, require_admin
 
@@ -2409,3 +2411,184 @@ def switch_family(
         "household_id": target_h.id,
         "household_name": target_h.name,
     }
+
+
+# ==========================================
+# MOBILE APP RELEASES & MANDATORY UPDATE CHECK
+# ==========================================
+
+_LATEST_RELEASE_CACHE: dict[str, tuple[float, dict | None]] = {}
+
+
+def invalidate_release_cache(platform: str | None = None):
+    if platform:
+        _LATEST_RELEASE_CACHE.pop(platform.lower().strip(), None)
+    else:
+        _LATEST_RELEASE_CACHE.clear()
+
+
+def _get_latest_release_snapshot(platform: str, db: Session, use_cache: bool = False) -> dict | None:
+    plat = platform.lower().strip()
+    now = time_mod.time()
+    if use_cache and plat in _LATEST_RELEASE_CACHE:
+        cached_at, cached_val = _LATEST_RELEASE_CACHE[plat]
+        if now - cached_at < 30.0:
+            return cached_val
+
+    latest = (
+        db.query(AppRelease)
+        .filter(AppRelease.platform == plat, AppRelease.is_active.is_(True))
+        .order_by(AppRelease.version_code.desc(), AppRelease.created_at.desc())
+        .first()
+    )
+    val = None
+    if latest:
+        max_min_supported = (
+            db.query(func.max(AppRelease.min_supported_version_code))
+            .filter(AppRelease.platform == plat, AppRelease.is_active.is_(True))
+            .scalar()
+        ) or 1
+        val = {
+            "version_code": latest.version_code,
+            "version_name": latest.version_name,
+            "min_supported_version_code": max(latest.min_supported_version_code, int(max_min_supported)),
+            "is_mandatory": latest.is_mandatory,
+            "download_url": latest.download_url,
+            "release_notes": latest.release_notes,
+            "published_at": latest.created_at,
+        }
+    _LATEST_RELEASE_CACHE[plat] = (now, val)
+    return val
+
+
+def evaluate_app_version(platform: str, current_version_code: int, db: Session, use_cache: bool = False) -> dict:
+    plat = platform.lower().strip()
+    snap = _get_latest_release_snapshot(plat, db, use_cache=use_cache)
+    if not snap:
+        return {
+            "platform": plat,
+            "current_version_code": current_version_code,
+            "latest_version_code": max(1, current_version_code),
+            "latest_version_name": "1.0.0",
+            "min_supported_version_code": 1,
+            "update_available": False,
+            "force_update": False,
+            "download_url": None,
+            "release_notes": None,
+            "published_at": None,
+        }
+
+    latest_code = snap["version_code"]
+    min_code = snap["min_supported_version_code"]
+    update_available = latest_code > current_version_code
+    force_update = (update_available and snap["is_mandatory"]) or (current_version_code < min_code)
+    pub_at = snap["published_at"]
+    return {
+        "platform": plat,
+        "current_version_code": current_version_code,
+        "latest_version_code": latest_code,
+        "latest_version_name": snap["version_name"],
+        "min_supported_version_code": min_code,
+        "update_available": update_available,
+        "force_update": force_update,
+        "download_url": snap["download_url"],
+        "release_notes": snap["release_notes"],
+        "published_at": pub_at.isoformat() if hasattr(pub_at, "isoformat") else pub_at,
+    }
+
+
+@router.get("/app/version-check", response_model=AppVersionCheckOut)
+def check_app_version(
+    platform: str = Query(default="android", pattern="^(android|ios)$"),
+    current_version_code: int = Query(default=1, ge=0),
+    db: Session = Depends(get_db),
+):
+    return evaluate_app_version(platform, current_version_code, db, use_cache=False)
+
+
+@router.get("/admin/app-releases", response_model=list[AppReleaseOut])
+def list_app_releases(
+    platform: str | None = Query(default=None, pattern="^(android|ios)$"),
+    user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    q = db.query(AppRelease).filter(AppRelease.is_active.is_(True))
+    if platform:
+        q = q.filter(AppRelease.platform == platform)
+    return q.order_by(AppRelease.version_code.desc(), AppRelease.created_at.desc()).all()
+
+
+@router.post("/admin/app-releases", response_model=AppReleaseOut, status_code=201)
+def publish_app_release(
+    payload: AppReleaseIn,
+    user: User = Depends(require_admin),
+    h: Household = Depends(current_household),
+    db: Session = Depends(get_db),
+):
+    dup = (
+        db.query(AppRelease)
+        .filter(
+            AppRelease.platform == payload.platform,
+            AppRelease.version_code == payload.version_code,
+            AppRelease.is_active.is_(True),
+        )
+        .first()
+    )
+    if dup:
+        raise HTTPException(
+            status_code=409,
+            detail=f"An active {payload.platform} release with version_code {payload.version_code} already exists. Use a higher version_code for a new update.",
+        )
+
+    effective_min = payload.min_supported_version_code
+    if payload.is_mandatory and effective_min < payload.version_code:
+        effective_min = payload.version_code
+
+    rel = AppRelease(
+        platform=payload.platform,
+        version_code=payload.version_code,
+        version_name=payload.version_name.strip(),
+        min_supported_version_code=effective_min,
+        is_mandatory=payload.is_mandatory,
+        download_url=payload.download_url.strip(),
+        release_notes=payload.release_notes.strip() if payload.release_notes else None,
+        published_by_email=user.email,
+        is_active=True,
+    )
+    db.add(rel)
+    db.flush()
+    db.add(AuditLog(
+        household_id=h.id,
+        actor_user_id=user.id,
+        entity_type="app_release",
+        entity_id=rel.id,
+        action="publish",
+        details=f"Published {rel.platform} app v{rel.version_name} (code {rel.version_code}, mandatory={rel.is_mandatory}).",
+    ))
+    db.commit()
+    db.refresh(rel)
+    invalidate_release_cache(payload.platform)
+    return rel
+
+
+@router.delete("/admin/app-releases/{release_id}", status_code=204)
+def deactivate_app_release(
+    release_id: str,
+    user: User = Depends(require_admin),
+    h: Household = Depends(current_household),
+    db: Session = Depends(get_db),
+):
+    rel = db.get(AppRelease, release_id)
+    if not rel or not rel.is_active:
+        raise HTTPException(status_code=404, detail="App release not found")
+    rel.is_active = False
+    db.add(AuditLog(
+        household_id=h.id,
+        actor_user_id=user.id,
+        entity_type="app_release",
+        entity_id=rel.id,
+        action="deactivate",
+        details=f"Deactivated {rel.platform} release v{rel.version_name} (code {rel.version_code}).",
+    ))
+    db.commit()
+    invalidate_release_cache(rel.platform)

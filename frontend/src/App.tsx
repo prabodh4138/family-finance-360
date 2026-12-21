@@ -9,7 +9,7 @@ import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
 import {
   api, type Account, type AccountStatement, type Budget, type Category,
   type Member, type Loan, type SavingsGoal, type Summary, type Transaction,
-  type UserMe, type AuditLog, type FamilySummary
+  type UserMe, type AuditLog, type FamilySummary, type AppRelease
 } from './api';
 
 const money = (value: number | string) =>
@@ -167,6 +167,13 @@ export default function App() {
   const [resetAdminPass, setResetAdminPass] = useState('');
   const [backupBusy, setBackupBusy] = useState(false);
   const [newFamilyModalName, setNewFamilyModalName] = useState('');
+  const [appReleases, setAppReleases] = useState<AppRelease[]>([]);
+  const [relVersionCode, setRelVersionCode] = useState('2');
+  const [relVersionName, setRelVersionName] = useState('1.1.0');
+  const [relMinCode, setRelMinCode] = useState('2');
+  const [relDownloadUrl, setRelDownloadUrl] = useState('');
+  const [relNotes, setRelNotes] = useState('');
+  const [relMandatory, setRelMandatory] = useState(true);
 
   // Budget & Goal form states
   const [budgetName, setBudgetName] = useState('');
@@ -2565,7 +2572,156 @@ export default function App() {
                 </div>
               </section>
 
-              {/* Section 5: Live Household Audit Logs */}
+              {/* Section 5: Developer Mobile App Releases & Mandatory Updates */}
+              <section className="panel">
+                <div className="panel-head">
+                  <div>
+                    <h2>📱 Android App Releases & Forced Updates</h2>
+                    <p className="muted">
+                      Publish new Android APK versions; users running older builds will be required to update when Mandatory Update is enabled
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={async () => {
+                      try {
+                        const list = await api.appReleases('android');
+                        setAppReleases(list);
+                        if (list.length) {
+                          const nextCode = list[0].version_code + 1;
+                          setRelVersionCode(String(nextCode));
+                          setRelMinCode(String(nextCode));
+                        }
+                        notifySuccess('App releases refreshed.');
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : 'Failed to load releases');
+                      }
+                    }}
+                  >
+                    🔄 Load Releases
+                  </button>
+                </div>
+
+                <form
+                  className="form-stack"
+                  style={{ marginTop: 14, background: '#f8faf8', padding: 14, borderRadius: 10, border: '1px solid #e7ede8' }}
+                  onSubmit={async e => {
+                    e.preventDefault();
+                    setBusy(true);
+                    setError('');
+                    try {
+                      await api.publishAppRelease({
+                        platform: 'android',
+                        version_code: Number(relVersionCode),
+                        version_name: relVersionName.trim(),
+                        min_supported_version_code: Number(relMinCode || relVersionCode),
+                        is_mandatory: relMandatory,
+                        download_url: relDownloadUrl.trim(),
+                        release_notes: relNotes.trim() || undefined,
+                      });
+                      const list = await api.appReleases('android');
+                      setAppReleases(list);
+                      setRelNotes('');
+                      notifySuccess(`Android v${relVersionName.trim()} (code ${relVersionCode}) published!`);
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Failed to publish release');
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 10 }}>
+                    <label>
+                      Version Code (Build #)
+                      <input type="number" min="1" required value={relVersionCode} onChange={e => setRelVersionCode(e.target.value)} />
+                    </label>
+                    <label>
+                      Version Name
+                      <input required value={relVersionName} onChange={e => setRelVersionName(e.target.value)} placeholder="1.1.0" />
+                    </label>
+                    <label>
+                      Min Supported Build #
+                      <input type="number" min="1" required value={relMinCode} onChange={e => setRelMinCode(e.target.value)} />
+                    </label>
+                  </div>
+                  <label>
+                    APK Download URL (GitHub Release / Direct HTTPS APK Link)
+                    <input
+                      type="url"
+                      required
+                      value={relDownloadUrl}
+                      onChange={e => setRelDownloadUrl(e.target.value)}
+                      placeholder="https://github.com/prabodh4138/family-finance-360/releases/download/v1.1.0/app-release.apk"
+                    />
+                  </label>
+                  <label>
+                    Release Notes
+                    <input value={relNotes} onChange={e => setRelNotes(e.target.value)} placeholder="e.g. Bug fixes & new Android improvements" />
+                  </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={relMandatory}
+                      onChange={e => setRelMandatory(e.target.checked)}
+                      style={{ width: 'auto' }}
+                    />
+                    <span>Mandatory Update (Users must update to continue using the Android app)</span>
+                  </label>
+                  <button className="primary" style={{ justifySelf: 'start' }} disabled={busy}>
+                    {busy ? 'Publishing…' : '🚀 Publish Android App Update'}
+                  </button>
+                </form>
+
+                {appReleases.length > 0 && (
+                  <div style={{ overflowX: 'auto', marginTop: 14 }}>
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Version</th>
+                          <th>Build #</th>
+                          <th>Min Build</th>
+                          <th>Mode</th>
+                          <th>Download URL</th>
+                          <th>Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {appReleases.map(rel => (
+                          <tr key={rel.id}>
+                            <td><b>v{rel.version_name}</b></td>
+                            <td>{rel.version_code}</td>
+                            <td>{rel.min_supported_version_code}</td>
+                            <td>
+                              <span className={`badge ${rel.is_mandatory ? 'badge-rose' : 'badge-amber'}`}>
+                                {rel.is_mandatory ? 'Mandatory' : 'Optional'}
+                              </span>
+                            </td>
+                            <td style={{ maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              <small>{rel.download_url}</small>
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="danger-ghost btn-sm"
+                                onClick={async () => {
+                                  await api.deactivateAppRelease(rel.id);
+                                  setAppReleases(prev => prev.filter(x => x.id !== rel.id));
+                                  notifySuccess(`Release v${rel.version_name} deactivated.`);
+                                }}
+                              >
+                                Remove
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+
+              {/* Section 6: Live Household Audit Logs */}
               <section className="panel">
                 <div className="panel-head">
                   <div>

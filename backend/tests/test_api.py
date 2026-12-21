@@ -847,6 +847,98 @@ def test_multi_family_member_assignment():
     assert Decimal(str(father_acc["current_balance"])) == Decimal("45000.00")
 
 
+def test_app_version_check_and_mandatory_update():
+    uid = uuid.uuid4().hex[:8]
+    admin_email = f"release_admin_{uid}@example.com"
+    member_email = f"release_member_{uid}@example.com"
+    pwd = "ReleasePass123!"
+
+    reg = client.post("/api/v1/auth/register", json={
+        "email": admin_email,
+        "full_name": "Release Admin",
+        "password": pwd,
+        "household_name": "Release Family",
+    })
+    assert reg.status_code == 201
+    admin_headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    # Member without admin role cannot publish releases
+    m_res = client.post("/api/v1/members", headers=admin_headers, json={
+        "name": "Regular Relative",
+        "relationship_label": "Sibling",
+        "email": member_email,
+        "role": "member",
+        "initial_password": pwd,
+    })
+    assert m_res.status_code == 201
+    m_login = client.post("/api/v1/auth/login", json={"email": member_email, "password": pwd})
+    assert m_login.status_code == 200
+    member_headers = {"Authorization": f"Bearer {m_login.json()['access_token']}"}
+
+    forbidden_pub = client.post("/api/v1/admin/app-releases", headers=member_headers, json={
+        "platform": "android",
+        "version_code": 9901,
+        "version_name": "99.0.1",
+        "min_supported_version_code": 9901,
+        "is_mandatory": True,
+        "download_url": "https://example.com/app-v99.apk",
+    })
+    assert forbidden_pub.status_code == 403
+
+    published_id = None
+    try:
+        pub = client.post("/api/v1/admin/app-releases", headers=admin_headers, json={
+            "platform": "android",
+            "version_code": 9901,
+            "version_name": "99.0.1",
+            "min_supported_version_code": 9901,
+            "is_mandatory": True,
+            "download_url": "https://example.com/app-v99.apk",
+            "release_notes": "Mandatory update test",
+        })
+        assert pub.status_code == 201
+        published_id = pub.json()["id"]
+
+        # Public version check endpoint detects force update for old code=1
+        chk_old = client.get("/api/v1/app/version-check?platform=android&current_version_code=1")
+        assert chk_old.status_code == 200
+        chk_old_json = chk_old.json()
+        assert chk_old_json["update_available"] is True
+        assert chk_old_json["force_update"] is True
+        assert chk_old_json["latest_version_code"] == 9901
+
+        # Current code=9901 passes cleanly
+        chk_new = client.get("/api/v1/app/version-check?platform=android&current_version_code=9901")
+        assert chk_new.status_code == 200
+        assert chk_new.json()["force_update"] is False
+
+        # Android client on old build is blocked with HTTP 426 Upgrade Required
+        blocked = client.get("/api/v1/accounts", headers={
+            **admin_headers,
+            "X-App-Platform": "android",
+            "X-App-Version-Code": "1",
+        })
+        assert blocked.status_code == 426
+        assert blocked.json()["update_info"]["force_update"] is True
+
+        # Android client on latest build passes cleanly
+        allowed = client.get("/api/v1/accounts", headers={
+            **admin_headers,
+            "X-App-Platform": "android",
+            "X-App-Version-Code": "9901",
+        })
+        assert allowed.status_code == 200
+
+        # Web clients without X-App-Platform remain unblocked
+        web_ok = client.get("/api/v1/accounts", headers=admin_headers)
+        assert web_ok.status_code == 200
+    finally:
+        if published_id:
+            del_res = client.delete(f"/api/v1/admin/app-releases/{published_id}", headers=admin_headers)
+            assert del_res.status_code == 204
+
+
+
 
 
 

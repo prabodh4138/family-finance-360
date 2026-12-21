@@ -89,6 +89,20 @@ export interface FamilySummary {
   is_active_workspace: boolean;
 }
 
+export interface AppRelease {
+  id: string;
+  platform: string;
+  version_code: number;
+  version_name: string;
+  min_supported_version_code: number;
+  is_mandatory: boolean;
+  download_url: string;
+  release_notes?: string | null;
+  published_by_email?: string | null;
+  is_active: boolean;
+  created_at: string;
+}
+
 export interface Account {
   id: string;
   name: string;
@@ -397,6 +411,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  appReleases: (platform = 'android') => request<AppRelease[]>(`/admin/app-releases?platform=${platform}`),
+  publishAppRelease: (payload: {
+    platform: 'android' | 'ios';
+    version_code: number;
+    version_name: string;
+    min_supported_version_code: number;
+    is_mandatory: boolean;
+    download_url: string;
+    release_notes?: string;
+  }) => request<AppRelease>('/admin/app-releases', { method: 'POST', body: JSON.stringify(payload) }),
+  deactivateAppRelease: (releaseId: string) => request<void>(`/admin/app-releases/${releaseId}`, { method: 'DELETE' }),
 
   // Transactions
   transactions: (params: { type?: string; member_id?: string; category_id?: string; account_id?: string; month?: string; search?: string } = {}) => {

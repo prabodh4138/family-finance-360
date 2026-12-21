@@ -174,3 +174,20 @@ class PasswordResetOTP(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AppRelease(Base):
+    """Stores mobile application release metadata for OTA update & force-upgrade checks."""
+
+    __tablename__ = "app_releases"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    platform: Mapped[str] = mapped_column(String(30), default="android", index=True)
+    version_code: Mapped[int] = mapped_column(Integer, index=True)
+    version_name: Mapped[str] = mapped_column(String(40))
+    min_supported_version_code: Mapped[int] = mapped_column(Integer, default=1)
+    is_mandatory: Mapped[bool] = mapped_column(Boolean, default=True)
+    download_url: Mapped[str] = mapped_column(Text)
+    release_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    published_by_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

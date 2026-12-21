@@ -346,3 +346,41 @@ class FamilyCreateIn(BaseModel):
 
 class SwitchFamilyIn(BaseModel):
     household_id: str
+
+# -------------------------------------------------------------
+# Mobile App Release & Mandatory Update Schemas
+# -------------------------------------------------------------
+class AppReleaseIn(BaseModel):
+    platform: str = Field(default="android", pattern="^(android|ios)$")
+    version_code: int = Field(ge=1)
+    version_name: str = Field(min_length=1, max_length=40)
+    min_supported_version_code: int = Field(default=1, ge=1)
+    is_mandatory: bool = True
+    download_url: str = Field(min_length=5, max_length=1000)
+    release_notes: str | None = None
+
+class AppReleaseOut(BaseModel):
+    id: str
+    platform: str
+    version_code: int
+    version_name: str
+    min_supported_version_code: int
+    is_mandatory: bool
+    download_url: str
+    release_notes: str | None = None
+    published_by_email: str | None = None
+    is_active: bool
+    created_at: datetime
+    model_config = ConfigDict(from_attributes=True)
+
+class AppVersionCheckOut(BaseModel):
+    platform: str
+    current_version_code: int
+    latest_version_code: int
+    latest_version_name: str
+    min_supported_version_code: int
+    update_available: bool
+    force_update: bool
+    download_url: str | None = None
+    release_notes: str | None = None
+    published_at: datetime | None = None

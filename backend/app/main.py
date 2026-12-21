@@ -5,7 +5,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from app.core.config import settings
-from app.api.routes import router
+from app.core.database import SessionLocal
+from app.api.routes import router, evaluate_app_version
 
 app = FastAPI(
     title=settings.app_name,
@@ -45,6 +46,30 @@ class SecurityAndRateLimitMiddleware(BaseHTTPMiddleware):
                 )
             timestamps.append(now)
             RATE_LIMIT_WINDOWS[key] = timestamps
+
+        # Enforce mandatory mobile app version updates for native Android clients
+        app_platform = request.headers.get("X-App-Platform", "").lower().strip()
+        app_ver_raw = request.headers.get("X-App-Version-Code", "").strip()
+        if (
+            app_platform in ("android", "ios")
+            and app_ver_raw.isdigit()
+            and request.method != "OPTIONS"
+            and not path.endswith("/app/version-check")
+            and not path.endswith("/health")
+        ):
+            db = SessionLocal()
+            try:
+                ver_info = evaluate_app_version(app_platform, int(app_ver_raw), db, use_cache=True)
+            finally:
+                db.close()
+            if ver_info.get("force_update"):
+                return JSONResponse(
+                    status_code=426,
+                    content={
+                        "detail": f"App update required. Please update to v{ver_info['latest_version_name']} to continue.",
+                        "update_info": ver_info,
+                    },
+                )
 
         response = await call_next(request)
 
