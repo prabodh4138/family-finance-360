@@ -52,14 +52,12 @@ if ($BuildApk) {
     try {
         flutter pub get
         if ($LASTEXITCODE -ne 0) { throw "flutter pub get failed" }
-        flutter build apk --release --split-per-abi --split-debug-info=build/app/symbols
-        if ($LASTEXITCODE -ne 0) { throw "flutter build apk --release --split-per-abi failed" }
-        $apkDir = Join-Path $mobileRoot "build\app\outputs\flutter-apk"
-        Write-Host "Optimized split APKs built successfully in $apkDir :" -ForegroundColor Green
-        Get-ChildItem $apkDir -Filter "*.apk" | ForEach-Object {
-            Write-Host ("  - {0} ({1:N2} MB)" -f $_.Name, ($_.Length / 1MB)) -ForegroundColor Green
-        }
-        Write-Host "Upload app-arm64-v8a-release.apk (for modern 64-bit phones) to: $DownloadUrl" -ForegroundColor Yellow
+        flutter build apk --release --target-platform android-arm,android-arm64 --split-debug-info=build/app/symbols
+        if ($LASTEXITCODE -ne 0) { throw "flutter build apk --release failed" }
+        $apkOut = Join-Path $mobileRoot "build\app\outputs\flutter-apk\app-release.apk"
+        $sizeMb = [math]::Round((Get-Item $apkOut).Length / 1MB, 2)
+        Write-Host "Optimized mobile APK built successfully: $apkOut ($sizeMb MB)" -ForegroundColor Green
+        Write-Host "Upload app-release.apk to: $DownloadUrl" -ForegroundColor Yellow
     }
     finally {
         Pop-Location

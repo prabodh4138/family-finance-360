@@ -36,15 +36,14 @@ version: 1.1.0+2
 ```
 *(In Android, `versionCode` is the integer after `+`, e.g., `2`. Every new release must have a strictly higher integer build code than the previous release.)*
 
-### 2. Build the Optimized Release APKs
+### 2. Build the Optimized Mobile APK
 From `mobile/`:
 ```powershell
 flutter pub get
-flutter build apk --release --split-per-abi --split-debug-info=build/app/symbols
+flutter build apk --release --target-platform android-arm,android-arm64 --split-debug-info=build/app/symbols
 ```
-Output APK paths (with R8 shrinking, resource trimming, dedicated release keystore signing, and per-ABI splitting):
-- `mobile/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk` (Recommended for modern 64-bit Android phones)
-- `mobile/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk` (Older 32-bit Android phones)
+Output APK path (R8 shrinking, resource trimming, dedicated release keystore signing, ARM + ARM64 mobile architectures only, exact `versionCode`):
+- `mobile/build/app/outputs/flutter-apk/app-release.apk` (Works on both modern 64-bit and older 32-bit Android phones, without x86 emulator bloat)
 
 *(Tip: Keep `mobile/android/app/ff360-release.jks`, `mobile/android/key.properties`, and `mobile/build/app/symbols` backed up privately — they are gitignored for security, and keeping the same `.jks` signing key lets future updates install cleanly over older versions.)*
 
