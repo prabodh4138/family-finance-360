@@ -15,6 +15,48 @@ class AppVersionMeta {
   });
 }
 
+class OcrLine {
+  final String text;
+  final double left;
+  final double top;
+  final double right;
+  final double bottom;
+
+  const OcrLine({
+    required this.text,
+    required this.left,
+    required this.top,
+    required this.right,
+    required this.bottom,
+  });
+
+  double get centerX => (left + right) / 2.0;
+  double get centerY => (top + bottom) / 2.0;
+  double get height => (bottom - top).abs();
+
+  factory OcrLine.fromMap(Map<dynamic, dynamic> map) => OcrLine(
+        text: (map['text'] ?? '').toString(),
+        left: (map['left'] as num?)?.toDouble() ?? 0.0,
+        top: (map['top'] as num?)?.toDouble() ?? 0.0,
+        right: (map['right'] as num?)?.toDouble() ?? 0.0,
+        bottom: (map['bottom'] as num?)?.toDouble() ?? 0.0,
+      );
+}
+
+class OcrScanResult {
+  final double imageWidth;
+  final double imageHeight;
+  final String fullText;
+  final List<OcrLine> lines;
+
+  const OcrScanResult({
+    required this.imageWidth,
+    required this.imageHeight,
+    required this.fullText,
+    required this.lines,
+  });
+}
+
 class PlatformBridge {
   static const MethodChannel _channel = MethodChannel('com.familyfinance360.app/platform');
 
@@ -57,5 +99,20 @@ class PlatformBridge {
 
   static Future<String?> pickJsonFile() async {
     return await _channel.invokeMethod<String>('pickJsonFile');
+  }
+
+  static Future<OcrScanResult?> pickAndScanScreenshot() async {
+    final res = await _channel.invokeMapMethod<dynamic, dynamic>('pickAndScanScreenshot');
+    if (res == null) return null;
+    final rawLines = (res['lines'] as List?) ?? [];
+    return OcrScanResult(
+      imageWidth: (res['imageWidth'] as num?)?.toDouble() ?? 1080.0,
+      imageHeight: (res['imageHeight'] as num?)?.toDouble() ?? 2400.0,
+      fullText: (res['fullText'] ?? '').toString(),
+      lines: rawLines
+          .whereType<Map>()
+          .map((e) => OcrLine.fromMap(e))
+          .toList(),
+    );
   }
 }

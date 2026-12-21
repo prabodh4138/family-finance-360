@@ -3,6 +3,7 @@ import '../state/app_store.dart';
 import '../utils/formatters.dart';
 import '../widgets/common_widgets.dart';
 import '../widgets/finance_sheets.dart';
+import 'screenshot_import_screen.dart';
 
 class DashboardTab extends StatefulWidget {
   final AppStore store;
@@ -157,6 +158,21 @@ class _DashboardTabState extends State<DashboardTab> {
                       onPressed: () => showTransferSheet(context, store),
                       icon: const Icon(Icons.swap_horiz, size: 16),
                       label: const Text('Transfer'),
+                    ),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: BorderSide(color: Colors.white.withAlpha(70)),
+                      ),
+                      onPressed: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => ScreenshotImportScreen(store: store),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.document_scanner_outlined, size: 16),
+                      label: const Text('Scan Screenshot'),
                     ),
                   ],
                 ),

@@ -25,7 +25,7 @@ from app.schemas.api import (
     MemberIn, MemberOut, MemberUpdateIn, MemberPasswordResetIn,
     AccountIn, AccountOut, AccountUpdateIn, TransferIn, TransferOut,
     CategoryIn, CategoryOut,
-    TransactionIn, TransactionUpdateIn, TransactionOut,
+    TransactionIn, TransactionUpdateIn, TransactionOut, BatchTransactionIn, BatchTransactionOut,
     DashboardOut, MemberBalanceOut, CategoryBreakdown, MonthlyTrend,
     BudgetIn, BudgetOut,
     SavingsGoalIn, SavingsGoalOut, SavingsGoalContributeIn,
@@ -1005,37 +1005,66 @@ def list_transactions(
     items = q.order_by(Transaction.transaction_date.desc()).offset(offset).limit(limit).all()
     return [format_tx_out(tx) for tx in items]
 
-@router.post("/transactions", response_model=TransactionOut, status_code=201)
-def add_transaction(
+def _prepare_single_transaction(
     payload: TransactionIn,
-    user: User = Depends(current_user),
-    h: Household = Depends(current_household),
-    db: Session = Depends(get_db)
-):
-    account = db.query(Account).filter(Account.id == payload.account_id, Account.household_id == h.id, Account.is_active.is_(True)).first()
+    user: User,
+    h: Household,
+    db: Session,
+    running_balances: dict[str, tuple[Account, Decimal]] | None = None,
+) -> tuple[Transaction, bool]:
+    """Validate and prepare a Transaction for insertion; returns (tx, already_existed)."""
+    if payload.transaction_type not in (TransactionType.income, TransactionType.expense):
+        raise HTTPException(status_code=422, detail="Only 'income' or 'expense' transactions can be recorded here.")
+
+    account = db.query(Account).filter(
+        Account.id == payload.account_id,
+        Account.household_id == h.id,
+        Account.is_active.is_(True),
+    ).first()
     if not account:
         raise HTTPException(status_code=422, detail="Select a valid household account")
     if payload.member_id:
-        member = db.query(FamilyMember).filter(FamilyMember.id == payload.member_id, FamilyMember.household_id == h.id, FamilyMember.is_active.is_(True)).first()
+        member = db.query(FamilyMember).filter(
+            FamilyMember.id == payload.member_id,
+            FamilyMember.household_id == h.id,
+            FamilyMember.is_active.is_(True),
+        ).first()
         if not member:
             raise HTTPException(status_code=422, detail="Select an active family member")
     if payload.category_id:
-        category = db.query(Category).filter(Category.id == payload.category_id, Category.household_id == h.id).first()
+        category = db.query(Category).filter(
+            Category.id == payload.category_id,
+            Category.household_id == h.id,
+        ).first()
         if not category:
             raise HTTPException(status_code=422, detail="Select a valid category")
     if payload.client_request_id:
-        existing = db.query(Transaction).filter(Transaction.household_id == h.id, Transaction.client_request_id == payload.client_request_id).first()
+        existing = db.query(Transaction).filter(
+            Transaction.household_id == h.id,
+            Transaction.client_request_id == payload.client_request_id,
+        ).first()
         if existing:
-            return format_tx_out(existing)
+            return existing, True
 
-    # REQUIREMENT: Account balance cannot be negative
-    if payload.transaction_type == TransactionType.expense:
+    if running_balances is not None:
+        if account.id not in running_balances:
+            running_balances[account.id] = (account, compute_account_balance(account, h.id, db))
+        current_bal = running_balances[account.id][1]
+    else:
         current_bal = compute_account_balance(account, h.id, db)
+
+    if payload.transaction_type == TransactionType.expense:
         if current_bal < payload.amount:
             raise HTTPException(
                 status_code=422,
                 detail=f"Account balance cannot be negative. Account '{account.name}' has balance ₹{current_bal:,.2f}, cannot debit ₹{payload.amount:,.2f}."
             )
+        next_bal = current_bal - Decimal(str(payload.amount))
+    else:
+        next_bal = current_bal + Decimal(str(payload.amount))
+
+    if running_balances is not None:
+        running_balances[account.id] = (account, next_bal)
 
     direction = "out" if payload.transaction_type == TransactionType.expense else "in"
     tx = Transaction(
@@ -1045,10 +1074,61 @@ def add_transaction(
     )
     db.add(tx)
     db.flush()
-    db.add(AuditLog(household_id=h.id, actor_user_id=user.id, entity_type="transaction", entity_id=tx.id, action="create"))
+    db.add(AuditLog(
+        household_id=h.id,
+        actor_user_id=user.id,
+        entity_type="transaction",
+        entity_id=tx.id,
+        action="create",
+        details=f"{payload.transaction_type.value}: ₹{payload.amount} ({payload.description[:60]})",
+    ))
+    return tx, False
+
+
+@router.post("/transactions", response_model=TransactionOut, status_code=201)
+def add_transaction(
+    payload: TransactionIn,
+    user: User = Depends(current_user),
+    h: Household = Depends(current_household),
+    db: Session = Depends(get_db)
+):
+    tx, existed = _prepare_single_transaction(payload, user, h, db)
+    if existed:
+        return format_tx_out(tx)
     db.commit()
     db.refresh(tx)
     return format_tx_out(tx)
+
+
+@router.post("/transactions/batch", response_model=BatchTransactionOut, status_code=201)
+def add_transactions_batch(
+    payload: BatchTransactionIn,
+    user: User = Depends(current_user),
+    h: Household = Depends(current_household),
+    db: Session = Depends(get_db)
+):
+    """Import multiple reviewed transactions atomically in chronological order."""
+    running_balances: dict[str, tuple[Account, Decimal]] = {}
+    ordered_items = sorted(payload.items, key=lambda x: x.transaction_date)
+    created_txs: list[Transaction] = []
+    try:
+        for item in ordered_items:
+            tx, _ = _prepare_single_transaction(item, user, h, db, running_balances=running_balances)
+            created_txs.append(tx)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Batch transaction import failed: {exc}")
+
+    for tx in created_txs:
+        db.refresh(tx)
+    return BatchTransactionOut(
+        created_count=len(created_txs),
+        transactions=[format_tx_out(tx) for tx in created_txs],
+    )
 
 @router.patch("/transactions/{transaction_id}", response_model=TransactionOut)
 def update_transaction(

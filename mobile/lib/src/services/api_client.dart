@@ -473,6 +473,11 @@ class ApiClient {
     return TransactionItem.fromJson(res as Map<String, dynamic>);
   }
 
+  Future<int> addTransactionsBatch(List<Map<String, dynamic>> items) async {
+    final res = await _send('POST', '/transactions/batch', body: {'items': items});
+    return ((res as Map<String, dynamic>)['created_count'] as num?)?.toInt() ?? items.length;
+  }
+
   Future<TransactionItem> editTransaction(
     String id, {
     required String accountId,

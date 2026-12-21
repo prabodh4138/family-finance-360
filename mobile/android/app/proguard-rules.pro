@@ -6,6 +6,7 @@
 -keep class io.flutter.embedding.** { *; }
 -keep class androidx.core.content.FileProvider { *; }
 -keep class com.familyfinance360.family_finance_360_mobile.MainActivity { *; }
+-keep class com.google.mlkit.vision.text.** { *; }
 -dontwarn javax.annotation.**
 -dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
 

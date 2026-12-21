@@ -6,6 +6,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -14,7 +17,9 @@ import java.io.File
 class MainActivity : FlutterActivity() {
     private val channelName = "com.familyfinance360.app/platform"
     private val pickJsonRequestCode = 9402
+    private val pickImageRequestCode = 9403
     private var pendingPickResult: MethodChannel.Result? = null
+    private var pendingImageScanResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -117,6 +122,25 @@ class MainActivity : FlutterActivity() {
                         }
                     }
 
+                    "pickAndScanScreenshot" -> {
+                        if (pendingImageScanResult != null) {
+                            result.error("BUSY", "Screenshot picker already open", null)
+                            return@setMethodCallHandler
+                        }
+                        pendingImageScanResult = result
+                        try {
+                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "image/*"
+                            }
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(intent, pickImageRequestCode)
+                        } catch (e: Exception) {
+                            pendingImageScanResult = null
+                            result.error("IMAGE_PICK_ERROR", e.message, null)
+                        }
+                    }
+
                     else -> result.notImplemented()
                 }
             }
@@ -138,6 +162,58 @@ class MainActivity : FlutterActivity() {
                 callback?.success(text)
             } catch (e: Exception) {
                 callback?.error("READ_ERROR", e.message, null)
+            }
+            return
+        }
+
+        if (requestCode == pickImageRequestCode && pendingImageScanResult != null) {
+            val callback = pendingImageScanResult
+            pendingImageScanResult = null
+            if (resultCode != Activity.RESULT_OK || data?.data == null) {
+                callback?.success(null)
+                return
+            }
+            try {
+                val uri = data.data!!
+                val image = InputImage.fromFilePath(this, uri)
+                val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                recognizer.process(image)
+                    .addOnSuccessListener { visionText ->
+                        val lineList = mutableListOf<Map<String, Any>>()
+                        for (block in visionText.textBlocks) {
+                            for (line in block.lines) {
+                                val box = line.boundingBox
+                                if (box != null) {
+                                    lineList.add(
+                                        mapOf(
+                                            "text" to line.text,
+                                            "left" to box.left,
+                                            "top" to box.top,
+                                            "right" to box.right,
+                                            "bottom" to box.bottom
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        callback?.success(
+                            mapOf(
+                                "imageWidth" to image.width,
+                                "imageHeight" to image.height,
+                                "fullText" to visionText.text,
+                                "lines" to lineList
+                            )
+                        )
+                    }
+                    .addOnFailureListener { exc ->
+                        callback?.error(
+                            "OCR_ERROR",
+                            exc.message ?: "Failed to read text from screenshot. Ensure Google Play Services OCR is ready and retry.",
+                            null
+                        )
+                    }
+            } catch (e: Exception) {
+                callback?.error("OCR_INIT_ERROR", e.message, null)
             }
         }
     }

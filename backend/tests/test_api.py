@@ -938,6 +938,87 @@ def test_app_version_check_and_mandatory_update():
             assert del_res.status_code == 204
 
 
+def test_batch_transaction_import():
+    uid = uuid.uuid4().hex[:8]
+    email = f"batch_{uid}@example.com"
+    pwd = "BatchPass123!"
+
+    reg = client.post("/api/v1/auth/register", json={
+        "email": email,
+        "full_name": "Batch Tester",
+        "password": pwd,
+        "household_name": "Batch Family",
+    })
+    assert reg.status_code == 201
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    accs = client.get("/api/v1/accounts", headers=headers).json()
+    bank_acc = next(a for a in accs if a["account_type"] == "bank")
+    upd = client.put(f"/api/v1/accounts/{bank_acc['id']}", headers=headers, json={
+        "name": bank_acc["name"],
+        "account_type": "bank",
+        "opening_balance": "500.00",
+    })
+    assert upd.status_code == 200
+
+    # Atomic rollback test: if any row makes balance negative chronologically, batch rejects with 422 and inserts 0 rows
+    bad_batch = client.post("/api/v1/transactions/batch", headers=headers, json={
+        "items": [
+            {
+                "account_id": bank_acc["id"],
+                "transaction_type": "income",
+                "amount": "200.00",
+                "description": "Small Credit",
+                "transaction_date": "2026-12-21T10:00:00+00:00",
+            },
+            {
+                "account_id": bank_acc["id"],
+                "transaction_type": "expense",
+                "amount": "900.00",
+                "description": "Overdraft Before Next Credit",
+                "transaction_date": "2026-12-19T12:00:00+00:00",
+            },
+        ]
+    })
+    assert bad_batch.status_code == 422
+    accs_after_fail = client.get("/api/v1/accounts", headers=headers).json()
+    assert Decimal(str(next(a for a in accs_after_fail if a["id"] == bank_acc["id"])["current_balance"])) == Decimal("500.00")
+
+    # Valid multi-date PhonePe-like batch
+    good_batch = client.post("/api/v1/transactions/batch", headers=headers, json={
+        "items": [
+            {
+                "account_id": bank_acc["id"],
+                "transaction_type": "expense",
+                "amount": "40.00",
+                "description": "Paid to MAHIGUN NISA",
+                "transaction_date": "2026-12-21T18:43:00+05:30",
+            },
+            {
+                "account_id": bank_acc["id"],
+                "transaction_type": "income",
+                "amount": "15000.00",
+                "description": "Received from SUVHAM NAYAK",
+                "transaction_date": "2026-12-21T10:43:00+05:30",
+            },
+            {
+                "account_id": bank_acc["id"],
+                "transaction_type": "expense",
+                "amount": "10.00",
+                "description": "Paid to ROSHNI TIRKEY",
+                "transaction_date": "2026-12-19T12:00:00+05:30",
+            },
+        ]
+    })
+    assert good_batch.status_code == 201
+    assert good_batch.json()["created_count"] == 3
+
+    accs_after_ok = client.get("/api/v1/accounts", headers=headers).json()
+    bal = Decimal(str(next(a for a in accs_after_ok if a["id"] == bank_acc["id"])["current_balance"]))
+    assert bal == Decimal("15450.00")
+
+
+
 
 
 

@@ -4,6 +4,7 @@ import '../state/app_store.dart';
 import '../utils/formatters.dart';
 import '../widgets/common_widgets.dart';
 import '../widgets/finance_sheets.dart';
+import 'screenshot_import_screen.dart';
 
 class TransactionsTab extends StatefulWidget {
   final AppStore store;
@@ -55,16 +56,30 @@ class _TransactionsTabState extends State<TransactionsTab> {
                         style: FilledButton.styleFrom(backgroundColor: AppColors.primary),
                         onPressed: () => showTransactionSheet(context, store),
                         icon: const Icon(Icons.add, size: 16),
-                        label: const Text('Add Transaction'),
+                        label: const Text('Add Txn'),
                       ),
                     ),
                     const SizedBox(width: 8),
-                    OutlinedButton.icon(
-                      onPressed: _exportCsv,
-                      icon: const Icon(Icons.download, size: 16),
-                      label: const Text('Export CSV'),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => ScreenshotImportScreen(store: store),
+                            ),
+                          );
+                        },
+                        icon: const Icon(Icons.document_scanner_outlined, size: 16),
+                        label: const Text('Scan Screenshot'),
+                      ),
                     ),
                   ],
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: _exportCsv,
+                  icon: const Icon(Icons.download, size: 16),
+                  label: const Text('Export Month Transactions CSV'),
                 ),
                 const SizedBox(height: 12),
                 TextField(

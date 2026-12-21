@@ -173,6 +173,13 @@ class TransactionOut(TransactionIn):
     loan_id: str | None = None
     model_config = ConfigDict(from_attributes=True)
 
+class BatchTransactionIn(BaseModel):
+    items: list[TransactionIn] = Field(min_length=1, max_length=100)
+
+class BatchTransactionOut(BaseModel):
+    created_count: int
+    transactions: list[TransactionOut]
+
 class CategoryBreakdown(BaseModel):
     category_name: str
     total_amount: Decimal
