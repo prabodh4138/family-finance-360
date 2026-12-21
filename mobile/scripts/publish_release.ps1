@@ -52,11 +52,14 @@ if ($BuildApk) {
     try {
         flutter pub get
         if ($LASTEXITCODE -ne 0) { throw "flutter pub get failed" }
-        flutter build apk --release
-        if ($LASTEXITCODE -ne 0) { throw "flutter build apk --release failed" }
-        $apkOut = Join-Path $mobileRoot "build\app\outputs\flutter-apk\app-release.apk"
-        Write-Host "APK built successfully at: $apkOut" -ForegroundColor Green
-        Write-Host "Upload this APK to your hosting URL before users tap Update Now: $DownloadUrl" -ForegroundColor Yellow
+        flutter build apk --release --split-per-abi --obfuscate --split-debug-info=build/app/symbols
+        if ($LASTEXITCODE -ne 0) { throw "flutter build apk --release --split-per-abi failed" }
+        $apkDir = Join-Path $mobileRoot "build\app\outputs\flutter-apk"
+        Write-Host "Optimized split APKs built successfully in $apkDir :" -ForegroundColor Green
+        Get-ChildItem $apkDir -Filter "*.apk" | ForEach-Object {
+            Write-Host ("  - {0} ({1:N2} MB)" -f $_.Name, ($_.Length / 1MB)) -ForegroundColor Green
+        }
+        Write-Host "Upload app-arm64-v8a-release.apk (for modern 64-bit phones) to: $DownloadUrl" -ForegroundColor Yellow
     }
     finally {
         Pop-Location

@@ -36,14 +36,17 @@ version: 1.1.0+2
 ```
 *(In Android, `versionCode` is the integer after `+`, e.g., `2`. Every new release must have a strictly higher integer build code than the previous release.)*
 
-### 2. Build the Release APK
+### 2. Build the Optimized Release APKs
 From `mobile/`:
 ```powershell
 flutter pub get
-flutter build apk --release
+flutter build apk --release --split-per-abi --obfuscate --split-debug-info=build/app/symbols
 ```
-Output APK path:
-`mobile/build/app/outputs/flutter-apk/app-release.apk`
+Output APK paths (with R8 shrinking, resource trimming, obfuscation, and per-ABI splitting):
+- `mobile/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk` (Recommended for modern 64-bit Android phones)
+- `mobile/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk` (Older 32-bit Android phones)
+
+*(Tip: Keep `mobile/build/app/symbols` archived privately if you ever want to symbolicate crash stack traces.)*
 
 > **Production Signing Tip**: Before distributing widely to relatives outside your development machine, generate an upload/release keystore (`keytool -genkey -v ...`) and configure signing in `mobile/android/app/build.gradle.kts`. Keep the same signing key across all future releases so Android allows in-place upgrades over previously installed versions without uninstalling!
 
